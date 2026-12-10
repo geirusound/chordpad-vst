@@ -95,7 +95,7 @@ namespace
 
         juce::Font getTextButtonFont(juce::TextButton&, int) override
         {
-            return uiFont(12.0f, true, 0.04f);
+            return uiFont(11.5f, true, 0.03f);
         }
 
         juce::Font getComboBoxFont(juce::ComboBox&) override
@@ -152,14 +152,14 @@ namespace
             drawChip(g, bounds, isOn, highlighted, down);
 
             g.setColour(isOn ? textColour : secondaryTextColour);
-            g.setFont(uiFont(12.0f, true, 0.04f));
+            g.setFont(uiFont(11.0f, true, 0.02f));
             g.drawText(button.getButtonText(),
-                       bounds.reduced(11.0f, 0.0f).withTrimmedRight(14.0f),
+                       bounds.reduced(9.0f, 0.0f).withTrimmedRight(14.0f),
                        juce::Justification::centredLeft, false);
 
             const float dot = 6.0f;
             auto dotBounds = juce::Rectangle<float>(
-                bounds.getRight() - 11.0f - dot,
+                bounds.getRight() - 9.0f - dot,
                 bounds.getCentreY() - dot * 0.5f, dot, dot);
             if (isOn)
             {
@@ -602,6 +602,252 @@ void KeyboardComponent::paint(juce::Graphics& g)
 }
 
 //==============================================================================
+KnobComponent::KnobComponent()
+{
+    setMouseCursor(juce::MouseCursor::UpDownResizeCursor);
+}
+
+void KnobComponent::setCaption(const juce::String& text)
+{
+    caption = text;
+    repaint();
+}
+
+void KnobComponent::setValueText(const juce::String& text)
+{
+    if (valueText != text) { valueText = text; repaint(); }
+}
+
+void KnobComponent::setNormalized(double value)
+{
+    normalized = juce::jlimit(0.0, 1.0, value);
+    repaint();
+}
+
+void KnobComponent::setNormalizedFromUser(double value)
+{
+    setNormalized(value);
+    if (onValueChanged) onValueChanged(normalized);
+}
+
+void KnobComponent::paint(juce::Graphics& g)
+{
+    const auto bounds = getLocalBounds().toFloat();
+    const float radius = 13.0f;
+    const juce::Point<float> centre(16.0f, bounds.getCentreY());
+    const auto disc = juce::Rectangle<float>(centre.x - radius,
+                                             centre.y - radius,
+                                             radius * 2.0f, radius * 2.0f);
+
+    g.setColour(chipColour);
+    g.fillEllipse(disc);
+    g.setColour(borderColour);
+    g.drawEllipse(disc.reduced(0.5f), 1.0f);
+
+    // Value arc + indicator: JUCE arc angles run clockwise from
+    // 12 o'clock, so min (7:30) is 225 degrees and the sweep to
+    // max (4:30) through the top is 270 degrees.
+    const float startAngle = juce::MathConstants<float>::pi * 1.25f;
+    const float sweep = juce::MathConstants<float>::pi * 1.5f;
+    const float angle = startAngle + sweep * (float) normalized;
+
+    juce::Path track;
+    const auto arcBounds = disc.reduced(2.5f);
+    track.addArc(arcBounds.getX(), arcBounds.getY(), arcBounds.getWidth(),
+                 arcBounds.getHeight(), startAngle, startAngle + sweep, true);
+    g.setColour(borderStrongColour);
+    g.strokePath(track, juce::PathStrokeType(2.5f));
+
+    if (normalized > 0.001)
+    {
+        juce::Path valueArc;
+        valueArc.addArc(arcBounds.getX(), arcBounds.getY(),
+                        arcBounds.getWidth(), arcBounds.getHeight(),
+                        startAngle, angle, true);
+        g.setColour(outputColour);
+        g.strokePath(valueArc, juce::PathStrokeType(2.5f));
+    }
+
+    const auto tip = centre + juce::Point<float>(
+        std::sin(angle), -std::cos(angle)) * (radius - 4.0f);
+    g.setColour(textColour);
+    g.drawLine(centre.x, centre.y, tip.x, tip.y, 2.0f);
+
+    g.setColour(dimTextColour);
+    g.setFont(uiFont(8.0f, true, 0.14f));
+    g.drawText(caption, bounds.withTrimmedLeft(32.0f).withHeight(12.0f)
+                            .translated(0.0f, 1.0f),
+               juce::Justification::bottomLeft, false);
+    g.setColour(textColour);
+    g.setFont(uiFont(11.5f, true));
+    g.drawText(valueText, bounds.withTrimmedLeft(32.0f).withTrimmedTop(13.0f),
+               juce::Justification::topLeft, false);
+}
+
+void KnobComponent::mouseDown(const juce::MouseEvent& e)
+{
+    dragStartY = e.y;
+    dragStartNormalized = normalized;
+}
+
+void KnobComponent::mouseDrag(const juce::MouseEvent& e)
+{
+    const double range = e.mods.isShiftDown() ? 600.0 : 150.0;
+    setNormalizedFromUser(dragStartNormalized
+                          + (dragStartY - e.y) / range);
+}
+
+void KnobComponent::mouseWheelMove(const juce::MouseEvent&,
+                                   const juce::MouseWheelDetails& wheel)
+{
+    setNormalizedFromUser(normalized + wheel.deltaY * 0.08);
+}
+
+//==============================================================================
+SeqStripComponent::SeqStripComponent()
+{
+    setRepaintsOnMouseActivity(false);
+}
+
+void SeqStripComponent::setState(
+    const std::array<ChordPadVSTAudioProcessor::SeqSlot,
+                     ChordPadVSTAudioProcessor::maxSeqSlots>& newSlots,
+    int newSlotCount, int newCursor, int newCurrentSlot)
+{
+    slots = newSlots;
+    slotCount = juce::jlimit(1, ChordPadVSTAudioProcessor::maxSeqSlots,
+                             newSlotCount);
+    cursor = newCursor;
+    currentSlot = newCurrentSlot;
+    repaint();
+}
+
+juce::Rectangle<int> SeqStripComponent::getSlotsArea() const
+{
+    return getLocalBounds().reduced(12, 0).withTrimmedTop(48)
+               .withHeight(36);
+}
+
+juce::Rectangle<int> SeqStripComponent::getDragHandleArea() const
+{
+    return { getWidth() - 12 - 104, 10, 104, 28 };
+}
+
+juce::Rectangle<int> SeqStripComponent::getSlotRect(int index) const
+{
+    const auto area = getSlotsArea();
+    const int gap = 8;
+    const int slotW = (area.getWidth() - gap * (slotCount - 1)) / slotCount;
+    return { area.getX() + index * (slotW + gap), area.getY(),
+             slotW, area.getHeight() };
+}
+
+void SeqStripComponent::paint(juce::Graphics& g)
+{
+    auto bounds = getLocalBounds().toFloat();
+    g.setColour(panelColour);
+    g.fillRoundedRectangle(bounds, cornerRadius);
+    g.setColour(borderColour);
+    g.drawRoundedRectangle(bounds.reduced(0.5f), cornerRadius, 1.0f);
+
+    bool anyFilled = false;
+    for (int i = 0; i < slotCount; ++i)
+        anyFilled = anyFilled || slots[(size_t) i].filled;
+
+    // Drag handle: a flat chip, labelled for what it does.
+    const auto handle = getDragHandleArea().toFloat();
+    drawChip(g, handle, false, false, false);
+    g.setColour(anyFilled ? textColour : dimTextColour);
+    g.setFont(uiFont(11.0f, true, 0.12f));
+    g.drawText("DRAG MIDI", handle, juce::Justification::centred, false);
+
+    for (int i = 0; i < slotCount; ++i)
+    {
+        const auto& slot = slots[(size_t) i];
+        const auto rect = getSlotRect(i).toFloat();
+        const bool isCurrent = i == currentSlot;
+        const bool isCursor = i == cursor;
+
+        g.setColour(slot.filled ? padFaceColour : chipColour);
+        g.fillRoundedRectangle(rect, cornerRadius);
+        if (isCurrent)
+        {
+            g.setColour(outputColour.withAlpha(0.30f));
+            g.fillRoundedRectangle(rect, cornerRadius);
+        }
+
+        if (isCurrent)
+        {
+            g.setColour(outputColour);
+            g.drawRoundedRectangle(rect.reduced(1.0f), cornerRadius, 2.0f);
+        }
+        else if (isCursor)
+        {
+            g.setColour(textColour.withAlpha(0.85f));
+            g.drawRoundedRectangle(rect.reduced(1.0f), cornerRadius, 2.0f);
+        }
+        else
+        {
+            g.setColour(borderColour);
+            g.drawRoundedRectangle(rect.reduced(0.5f), cornerRadius, 1.0f);
+        }
+
+        g.setColour(dimTextColour);
+        g.setFont(uiFont(9.0f, false, 0.08f));
+        g.drawText(juce::String(i + 1), rect.reduced(8.0f, 5.0f),
+                   juce::Justification::topLeft, false);
+
+        if (slot.filled)
+        {
+            g.setColour(textColour);
+            g.setFont(uiFont(17.0f, true));
+            g.drawText(juce::String::fromUTF8(slot.chord.displayName().c_str()),
+                       rect, juce::Justification::centred, false);
+        }
+        else
+        {
+            g.setColour(dimTextColour);
+            g.setFont(uiFont(15.0f, true));
+            g.drawText(juce::String::fromUTF8("\xe2\x80\x94"), rect,
+                       juce::Justification::centred, false);
+        }
+    }
+}
+
+void SeqStripComponent::mouseDown(const juce::MouseEvent& e)
+{
+    if (! e.mods.isLeftButtonDown())
+        return;
+    if (getDragHandleArea().contains(e.getPosition()))
+    {
+        dragArmed = true;
+        dragStarted = false;
+        return;
+    }
+    for (int i = 0; i < slotCount; ++i)
+        if (slots[(size_t) i].filled && getSlotRect(i).contains(e.getPosition()))
+        {
+            if (onSlotClicked) onSlotClicked(i);
+            return;
+        }
+}
+
+void SeqStripComponent::mouseDrag(const juce::MouseEvent& e)
+{
+    if (dragArmed && ! dragStarted && e.getDistanceFromDragStart() > 8)
+    {
+        dragStarted = true;
+        if (onDragRequested) onDragRequested();
+    }
+}
+
+void SeqStripComponent::mouseUp(const juce::MouseEvent&)
+{
+    dragArmed = false;
+    dragStarted = false;
+}
+
+//==============================================================================
 PadEditorPanel::PadEditorPanel(ChordPadVSTAudioProcessor& processor)
     : audioProcessor(processor)
 {
@@ -732,7 +978,7 @@ ChordPadVSTAudioProcessorEditor::ChordPadVSTAudioProcessorEditor(
     // Detected-chord panel.
     styleLabel(detectedCaption, 10.0f, secondaryTextColour, true,
                juce::Justification::centredLeft, 0.18f);
-    detectedCaption.setText("DETECTED CHORD", juce::dontSendNotification);
+    detectedCaption.setText("CHORD", juce::dontSendNotification);
     addAndMakeVisible(detectedCaption);
 
     styleLabel(detectedLabel, 48.0f, dimTextColour, true);
@@ -819,6 +1065,17 @@ ChordPadVSTAudioProcessorEditor::ChordPadVSTAudioProcessorEditor(
     };
     addAndMakeVisible(thruToggle);
 
+    // TRIG sits under the brand block: trigger notes C1-D#2 fire the
+    // pads only while it is on (default off, so piano-roll notes in
+    // that range stay ordinary notes).
+    trigToggle.setToggleState(audioProcessor.getTrigEnabled(),
+                              juce::dontSendNotification);
+    trigToggle.onClick = [this]
+    {
+        audioProcessor.setTrigEnabled(trigToggle.getToggleState());
+    };
+    addAndMakeVisible(trigToggle);
+
     editButton.setClickingTogglesState(true);
     editButton.onClick = [this]
     {
@@ -827,6 +1084,53 @@ ChordPadVSTAudioProcessorEditor::ChordPadVSTAudioProcessorEditor(
             pad.setEditMode(editMode);
     };
     addAndMakeVisible(editButton);
+
+    // SEQ (progression builder) toggle + strip controls.
+    seqToggle.setToggleState(audioProcessor.getSeqEnabled(),
+                             juce::dontSendNotification);
+    seqToggle.onClick = [this] { setSeqMode(seqToggle.getToggleState()); };
+    addAndMakeVisible(seqToggle);
+
+    styleLabel(seqCaption, 10.0f, secondaryTextColour, true,
+               juce::Justification::centredLeft, 0.18f);
+    seqCaption.setText("PROGRESSION", juce::dontSendNotification);
+    addChildComponent(seqCaption);
+
+    seqPlayButton.onClick = [this]
+    {
+        audioProcessor.setSeqPlaying(! audioProcessor.isSeqPlaying());
+        refreshSegmentedControls();
+    };
+    addChildComponent(seqPlayButton);
+
+    setupSegmented(seqCountButtons[0], "4 beats", 1004);
+    setupSegmented(seqCountButtons[1], "8 beats", 1004);
+    for (int i = 0; i < 2; ++i)
+    {
+        seqCountButtons[(size_t) i].onClick = [this, i]
+        {
+            audioProcessor.setSeqSlotCount(i == 0 ? 4 : 8);
+            refreshSegmentedControls();
+            refreshSeqStrip();
+        };
+        addChildComponent(seqCountButtons[(size_t) i]);
+    }
+
+    seqClearButton.onClick = [this]
+    {
+        audioProcessor.clearSeq();
+        refreshSeqStrip();
+    };
+    addChildComponent(seqClearButton);
+
+    seqStrip.onSlotClicked = [this] (int index)
+    {
+        audioProcessor.removeSeqSlot(index);
+        refreshSeqStrip();
+    };
+    seqStrip.onDragRequested = [this] { startSeqDrag(); };
+    addChildComponent(seqStrip);
+    seqStrip.toBack(); // caption/PLAY/count/CLEAR sit on top of it
 
     // Arpeggiator section.
     arpToggle.setToggleState(audioProcessor.getArpEnabled(),
@@ -849,27 +1153,45 @@ ChordPadVSTAudioProcessorEditor::ChordPadVSTAudioProcessorEditor(
     };
     addAndMakeVisible(arpPatternBox);
 
-    const char* rateNames[5] = { "1/4", "1/8", "1/8T", "1/16", "1/16T" };
-    for (int i = 0; i < 5; ++i)
-        arpRateBox.addItem(rateNames[i], i + 1);
-    arpRateBox.setSelectedId(audioProcessor.getArpRateIndex() + 1,
-                             juce::dontSendNotification);
-    arpRateBox.onChange = [this]
+    // Rate knob: snaps through musical divisions; with FREE on it
+    // becomes continuous (step length as a fraction of a beat).
+    arpRateKnob.setCaption("RATE");
+    arpRateKnob.onValueChanged = [this] (double norm)
     {
-        audioProcessor.setArpRateIndex(arpRateBox.getSelectedId() - 1);
+        if (audioProcessor.getArpFreeEnabled())
+        {
+            // Log scale: 0.05-2.0 beats across the knob.
+            audioProcessor.setArpFreeRateBeats(
+                0.05 * std::pow(40.0, norm));
+        }
+        else
+        {
+            const int index = (int) std::lround(
+                norm * (ChordPadVSTAudioProcessor::numArpRates - 1));
+            audioProcessor.setArpRateIndex(index);
+        }
+        refreshKnobs();
     };
-    addAndMakeVisible(arpRateBox);
+    addAndMakeVisible(arpRateKnob);
 
-    const char* gateNames[4] = { "25%", "50%", "75%", "100%" };
-    for (int i = 0; i < 4; ++i)
-        arpGateBox.addItem(gateNames[i], i + 1);
-    arpGateBox.setSelectedId(audioProcessor.getArpGateIndex() + 1,
-                             juce::dontSendNotification);
-    arpGateBox.onChange = [this]
+    arpFreeToggle.setToggleState(audioProcessor.getArpFreeEnabled(),
+                                 juce::dontSendNotification);
+    arpFreeToggle.onClick = [this]
     {
-        audioProcessor.setArpGateIndex(arpGateBox.getSelectedId() - 1);
+        audioProcessor.setArpFreeEnabled(arpFreeToggle.getToggleState());
+        refreshKnobs();
     };
-    addAndMakeVisible(arpGateBox);
+    addAndMakeVisible(arpFreeToggle);
+
+    // Gate knob: continuous 5-100%.
+    arpGateKnob.setCaption("GATE");
+    arpGateKnob.onValueChanged = [this] (double norm)
+    {
+        audioProcessor.setArpGatePercent(
+            (int) std::lround(5.0 + norm * 95.0));
+        refreshKnobs();
+    };
+    addAndMakeVisible(arpGateKnob);
 
     setupSegmented(arpOctaveButtons[0], "OCT 1", 1003);
     setupSegmented(arpOctaveButtons[1], "OCT 2", 1003);
@@ -909,13 +1231,6 @@ ChordPadVSTAudioProcessorEditor::ChordPadVSTAudioProcessorEditor(
     addAndMakeVisible(keyboard);
 
     styleLabel(footerLabel, 11.0f, dimTextColour);
-    footerLabel.setText(
-        juce::String::fromUTF8(
-            "Click: play  \xc2\xb7  Right-click: edit  \xc2\xb7  "
-            "Drag pad: paste chord / arp MIDI  \xc2\xb7  "
-            "Trigger notes C1\xe2\x80\x93" "D#2  \xc2\xb7  "
-            "Keyboard: magenta = output, cyan = played"),
-        juce::dontSendNotification);
     addAndMakeVisible(footerLabel);
 
     padEditor.onPadChanged = [this] { refreshPadLabels(); };
@@ -923,7 +1238,9 @@ ChordPadVSTAudioProcessorEditor::ChordPadVSTAudioProcessorEditor(
 
     refreshPadLabels();
     refreshSegmentedControls();
-    setSize(900, 580);
+    refreshKnobs();
+    seqMode = audioProcessor.getSeqEnabled();
+    setSeqMode(seqMode); // strip visibility, footer text, window height
     startTimerHz(30);
 }
 
@@ -958,6 +1275,119 @@ void ChordPadVSTAudioProcessorEditor::refreshSegmentedControls()
     for (int i = 0; i < 2; ++i)
         arpOctaveButtons[(size_t) i].setToggleState(i + 1 == octaves,
                                                     juce::dontSendNotification);
+    const int seqCount = audioProcessor.getSeqSlotCount();
+    seqCountButtons[0].setToggleState(seqCount == 4,
+                                      juce::dontSendNotification);
+    seqCountButtons[1].setToggleState(seqCount == 8,
+                                      juce::dontSendNotification);
+    seqPlayButton.setButtonText(audioProcessor.isSeqPlaying() ? "STOP"
+                                                              : "PLAY");
+}
+
+void ChordPadVSTAudioProcessorEditor::refreshKnobs()
+{
+    if (audioProcessor.getArpFreeEnabled())
+    {
+        const double beats = audioProcessor.getArpFreeRateBeats();
+        arpRateKnob.setNormalized(std::log(beats / 0.05) / std::log(40.0));
+        // Readout: step length as a percentage of one beat.
+        arpRateKnob.setValueText(
+            juce::String((int) std::lround(beats * 100.0)) + "%");
+    }
+    else
+    {
+        const int index = audioProcessor.getArpRateIndex();
+        arpRateKnob.setNormalized(
+            index / (double) (ChordPadVSTAudioProcessor::numArpRates - 1));
+        arpRateKnob.setValueText(
+            ChordPadVSTAudioProcessor::arpRateNameForIndex(index));
+    }
+    arpFreeToggle.setToggleState(audioProcessor.getArpFreeEnabled(),
+                                 juce::dontSendNotification);
+
+    const int gate = audioProcessor.getArpGatePercent();
+    arpGateKnob.setNormalized((gate - 5) / 95.0);
+    arpGateKnob.setValueText(juce::String(gate) + "%");
+}
+
+void ChordPadVSTAudioProcessorEditor::setSeqMode(bool shouldBeOn)
+{
+    seqMode = shouldBeOn;
+    audioProcessor.setSeqEnabled(shouldBeOn);
+    seqToggle.setToggleState(shouldBeOn, juce::dontSendNotification);
+
+    seqCaption.setVisible(shouldBeOn);
+    seqPlayButton.setVisible(shouldBeOn);
+    seqCountButtons[0].setVisible(shouldBeOn);
+    seqCountButtons[1].setVisible(shouldBeOn);
+    seqClearButton.setVisible(shouldBeOn);
+    seqStrip.setVisible(shouldBeOn);
+
+    footerLabel.setText(
+        juce::String::fromUTF8(
+            shouldBeOn
+                ? "SEQ: press pads to fill slots  \xc2\xb7  "
+                  "Click slot: remove  \xc2\xb7  PLAY: preview  \xc2\xb7  "
+                  "Drag MIDI: paste progression  \xc2\xb7  "
+                  "Right-click pad: edit"
+                : "Click: play  \xc2\xb7  Right-click: edit  \xc2\xb7  "
+                  "Drag pad: paste chord / arp MIDI  \xc2\xb7  "
+                  "Knobs: drag / wheel (Shift = fine)  \xc2\xb7  "
+                  "TRIG on: C1\xe2\x80\x93" "D#2 fire pads"),
+        juce::dontSendNotification);
+
+    refreshSeqStrip();
+    refreshSegmentedControls();
+    // The window grows by the strip height while SEQ is on.
+    setSize(900, shouldBeOn ? 684 : 580);
+    resized();
+    repaint();
+}
+
+void ChordPadVSTAudioProcessorEditor::refreshSeqStrip()
+{
+    lastSeqVersion = audioProcessor.getSeqVersion();
+    lastSeqCurrentSlot = audioProcessor.getSeqCurrentSlot();
+    seqStrip.setState(audioProcessor.getSeqSlots(),
+                      audioProcessor.getSeqSlotCount(),
+                      audioProcessor.getSeqCursor(),
+                      lastSeqCurrentSlot);
+}
+
+void ChordPadVSTAudioProcessorEditor::startSeqDrag()
+{
+    std::vector<chordpad::Chord> chords;
+    const auto slots = audioProcessor.getSeqSlots();
+    const int count = audioProcessor.getSeqSlotCount();
+    for (int i = 0; i < count; ++i)
+        if (slots[(size_t) i].filled)
+            chords.push_back(slots[(size_t) i].chord);
+    if (chords.empty())
+        return;
+
+    // One .mid for the whole progression: 1 beat per filled slot,
+    // block chords, or each beat arpeggiated while ARP is on.
+    chordpad::ProgressionArpSettings arp;
+    arp.enabled = audioProcessor.getArpEnabled();
+    arp.pattern = audioProcessor.getArpPattern();
+    arp.stepBeats = audioProcessor.getArpStepBeats();
+    arp.gateFraction = audioProcessor.getArpGateFraction();
+    arp.octaves = audioProcessor.getArpOctaves();
+    arp.seed = (std::uint32_t) juce::Time::currentTimeMillis();
+
+    const auto bytes = chordpad::buildProgressionMidiBytes(
+        chords, audioProcessor.getRootless(), audioProcessor.getBassMode(),
+        arp);
+
+    const auto file = juce::File::getSpecialLocation(juce::File::tempDirectory)
+        .getChildFile("PADMAN_prog_"
+                      + juce::String(juce::Time::currentTimeMillis())
+                      + ".mid");
+    if (! file.replaceWithData(bytes.data(), bytes.size()))
+        return;
+
+    juce::DragAndDropContainer::performExternalDragDropOfFiles(
+        { file.getFullPathName() }, false, &seqStrip);
 }
 
 int ChordPadVSTAudioProcessorEditor::dragLengthTicks() const
@@ -986,26 +1416,16 @@ void ChordPadVSTAudioProcessorEditor::startPadDrag(int index)
     if (arpOn)
     {
         // Paste the arpeggio itself: individual notes in rhythm,
-        // generated across the selected drag length at 480 PPQ.
-        const int stepTicks = juce::jmax(
-            1, (int) std::lround(480.0 * ChordPadVSTAudioProcessor::
-                                     arpStepPpqForRateIndex(
-                                         audioProcessor.getArpRateIndex())));
-        const int steps = juce::jmax(1, lengthTicks / stepTicks);
-        const int gateTicks = juce::jmax(
-            1, (int) std::lround(stepTicks * ChordPadVSTAudioProcessor::
-                                     arpGateFractionForIndex(
-                                         audioProcessor.getArpGateIndex())));
-        const auto sequence = chordpad::arpeggioSequence(
-            notes, audioProcessor.getArpPattern(),
-            audioProcessor.getArpOctaves(), steps,
-            (std::uint32_t) juce::Time::currentTimeMillis());
-
-        std::vector<chordpad::MidiNoteEvent> events;
-        for (int i = 0; i < (int) sequence.size(); ++i)
-            events.push_back({ sequence[(size_t) i], i * stepTicks,
-                               gateTicks, 100 });
-        bytes = chordpad::buildMidiFileBytes(events);
+        // generated across the selected drag length at 480 PPQ, at
+        // the knob rate (snapped division or FREE) and gate.
+        chordpad::ProgressionArpSettings arp;
+        arp.enabled = true;
+        arp.pattern = audioProcessor.getArpPattern();
+        arp.stepBeats = audioProcessor.getArpStepBeats();
+        arp.gateFraction = audioProcessor.getArpGateFraction();
+        arp.octaves = audioProcessor.getArpOctaves();
+        arp.seed = (std::uint32_t) juce::Time::currentTimeMillis();
+        bytes = chordpad::buildArpeggioMidiBytes(notes, lengthTicks, arp);
     }
     else
     {
@@ -1036,22 +1456,49 @@ void ChordPadVSTAudioProcessorEditor::applyKeyAssignFromControls()
 
 void ChordPadVSTAudioProcessorEditor::timerCallback()
 {
-    // Detected chord readout.
-    const auto name = audioProcessor.getDetectedChordName();
-    if (name != lastDetectedName)
+    // Big chord readout: most recent chord event (detected keyboard
+    // chord, pressed pad, SEQ preview slot). The last chord stays
+    // shown dimmed when nothing is sounding; "—" only before
+    // anything has ever played.
+    const auto name = audioProcessor.getDisplayChordName();
+    const bool displayActive = audioProcessor.isDisplayChordActive();
+    if (name != lastDisplayName || displayActive != lastDisplayActive)
     {
-        lastDetectedName = name;
+        lastDisplayName = name;
+        lastDisplayActive = displayActive;
         detectedLabel.setText(name.isEmpty()
                                   ? juce::String::fromUTF8("\xe2\x80\x94")
                                   : name,
                               juce::dontSendNotification);
         detectedLabel.setColour(juce::Label::textColourId,
-                                name.isEmpty() ? dimTextColour : textColour);
+                                name.isEmpty() ? dimTextColour
+                                : displayActive ? textColour
+                                                : secondaryTextColour);
     }
 
-    // Pad lit states (covers MIDI-triggered presses too).
+    // SEQ strip: slot edits/appends and the preview's current slot.
+    if (seqMode
+        && (audioProcessor.getSeqVersion() != lastSeqVersion
+            || audioProcessor.getSeqCurrentSlot() != lastSeqCurrentSlot))
+        refreshSeqStrip();
+    if (seqMode)
+        refreshSegmentedControls(); // PLAY/STOP label follows the engine
+
+    // Pad lit states (covers MIDI-triggered presses too), plus the
+    // SEQ preview's current slot lighting its source pad while that
+    // pad still holds the same chord.
+    int seqLitPad = -1;
+    if (seqMode && audioProcessor.getSeqCurrentSlot() >= 0)
+    {
+        const auto slots = audioProcessor.getSeqSlots();
+        const auto& slot = slots[(size_t) audioProcessor.getSeqCurrentSlot()];
+        if (slot.filled && slot.sourcePad >= 0
+            && audioProcessor.getPad(slot.sourcePad) == slot.chord)
+            seqLitPad = slot.sourcePad;
+    }
     for (int i = 0; i < ChordPadVSTAudioProcessor::numPads; ++i)
-        pads[(size_t) i].setActive(audioProcessor.isPadActive(i));
+        pads[(size_t) i].setActive(audioProcessor.isPadActive(i)
+                                   || i == seqLitPad);
 
     // Keyboard highlights.
     std::bitset<128> inState, outState;
@@ -1088,6 +1535,7 @@ void ChordPadVSTAudioProcessorEditor::resized()
     // Header: brand / detected / key assign.
     titleLabel.setBounds(22, 34, 190, 38);
     subTitleLabel.setBounds(24, 76, 170, 18);
+    trigToggle.setBounds(22, 100, 64, 28);
 
     detectedCaption.setBounds(242, 34, 312, 16);
     detectedLabel.setBounds(240, 52, 316, 60);
@@ -1102,32 +1550,56 @@ void ChordPadVSTAudioProcessorEditor::resized()
     dragLengthButtons[1].setBounds(724, 88, 68, 28);
     dragLengthButtons[2].setBounds(798, 88, 64, 28);
 
-    // Control row: performance toggles, then the ARP section.
-    rootlessToggle.setBounds(22, 138, 92, 32);
-    bassToggle.setBounds(122, 138, 68, 32);
-    thruToggle.setBounds(198, 138, 72, 32);
-    editButton.setBounds(278, 138, 68, 32);
+    // Control row: performance toggles, SEQ, then the ARP section,
+    // laid out left to right on the same 8 px grid.
+    {
+        int x = 22;
+        auto place = [&x] (juce::Component& c, int w)
+        {
+            c.setBounds(x, 138, w, 32);
+            x += w + 8;
+        };
+        place(rootlessToggle, 86);
+        place(bassToggle, 62);
+        place(thruToggle, 68);
+        place(editButton, 48);
+        place(seqToggle, 60);
+        x += 8; // section gap
+        place(arpToggle, 59);
+        place(arpPatternBox, 89);
+        place(arpRateKnob, 60);
+        place(arpFreeToggle, 60);
+        place(arpGateKnob, 60);
+        place(arpOctaveButtons[0], 54);
+        place(arpOctaveButtons[1], 54);
+    }
 
-    arpToggle.setBounds(366, 138, 72, 32);
-    arpPatternBox.setBounds(446, 138, 104, 32);
-    arpRateBox.setBounds(558, 138, 72, 32);
-    arpGateBox.setBounds(638, 138, 72, 32);
-    arpOctaveButtons[0].setBounds(718, 138, 76, 32);
-    arpOctaveButtons[1].setBounds(802, 138, 76, 32);
+    // SEQ strip (only while SEQ is on; everything below shifts down
+    // by the strip height + one grid gap).
+    const int seqOffset = seqMode ? 104 : 0;
+    if (seqMode)
+    {
+        seqStrip.setBounds(22, 186, 856, 96);
+        seqCaption.setBounds(34, 192, 160, 28);
+        seqPlayButton.setBounds(198, 196, 76, 28);
+        seqCountButtons[0].setBounds(282, 196, 72, 28);
+        seqCountButtons[1].setBounds(362, 196, 72, 28);
+        seqClearButton.setBounds(442, 196, 72, 28);
+    }
 
     // Pads on a strict grid.
-    bankALabel.setBounds(22, 190, 200, 16);
-    bankBLabel.setBounds(22, 310, 200, 16);
+    bankALabel.setBounds(22, 190 + seqOffset, 200, 16);
+    bankBLabel.setBounds(22, 310 + seqOffset, 200, 16);
 
-    const int padY[2] = { 210, 330 };
+    const int padY[2] = { 210 + seqOffset, 330 + seqOffset };
     const int padW = 100, padH = 88, gap = 8, left = 22;
     for (int bank = 0; bank < 2; ++bank)
         for (int i = 0; i < 8; ++i)
             pads[(size_t) (bank * 8 + i)].setBounds(
                 left + i * (padW + gap), padY[bank], padW, padH);
 
-    keyboard.setBounds(22, 434, 856, 104);
-    footerLabel.setBounds(22, 548, 856, 18);
+    keyboard.setBounds(22, 434 + seqOffset, 856, 104);
+    footerLabel.setBounds(22, 548 + seqOffset, 856, 18);
 
-    padEditor.setBounds(300, 150, 300, 268);
+    padEditor.setBounds(300, 150 + seqOffset / 2, 300, 268);
 }

@@ -1,6 +1,7 @@
 #include "ChordTheory.h"
 
 #include <algorithm>
+#include <cmath>
 #include <map>
 #include <random>
 
@@ -668,6 +669,74 @@ std::vector<unsigned char> buildMidiFileBytes(const std::vector<int>& notes,
     std::vector<MidiNoteEvent> events;
     for (int note : notes)
         events.push_back({ note, 0, std::max(1, lengthTicks), velocity });
+    return buildMidiFileBytes(events);
+}
+
+std::vector<unsigned char> buildProgressionMidiBytes(
+    const std::vector<Chord>& chords, bool rootless, bool bassMode,
+    const ProgressionArpSettings& arp)
+{
+    constexpr int ticksPerBeat = 480;
+    std::vector<MidiNoteEvent> events;
+
+    const int stepTicks = std::max(
+        1, (int) std::lround(ticksPerBeat * arp.stepBeats));
+    // Steps start inside the beat (dotted rates included: 1/8D starts
+    // at 0 and 360 ticks); a step crossing the beat line is cut at
+    // the line, exactly as the SEQ preview sounds it.
+    const int stepsPerBeat = std::max(
+        1, (ticksPerBeat + stepTicks - 1) / stepTicks);
+    const int gateTicks = std::max(
+        1, (int) std::lround(stepTicks * arp.gateFraction));
+
+    for (size_t i = 0; i < chords.size(); ++i)
+    {
+        const int beatStart = (int) i * ticksPerBeat;
+        const auto notes = chords[i].soundingNotes(rootless, bassMode);
+
+        if (! arp.enabled)
+        {
+            for (int note : notes)
+                events.push_back({ note, beatStart, ticksPerBeat, 100 });
+        }
+        else
+        {
+            // A different seed per chord so Random does not repeat the
+            // same instance every beat.
+            const auto sequence = arpeggioSequence(
+                notes, arp.pattern, arp.octaves, stepsPerBeat,
+                arp.seed + (std::uint32_t) i * 2654435761u);
+            for (int s = 0; s < (int) sequence.size(); ++s)
+            {
+                const int start = s * stepTicks;
+                if (start >= ticksPerBeat)
+                    break;
+                const int length = std::min(gateTicks,
+                                            ticksPerBeat - start);
+                events.push_back({ sequence[(size_t) s],
+                                   beatStart + start, length, 100 });
+            }
+        }
+    }
+    return buildMidiFileBytes(events);
+}
+
+std::vector<unsigned char> buildArpeggioMidiBytes(
+    const std::vector<int>& notes, int lengthTicks,
+    const ProgressionArpSettings& arp)
+{
+    const int stepTicks = std::max(
+        1, (int) std::lround(480.0 * arp.stepBeats));
+    const int steps = std::max(1, lengthTicks / stepTicks);
+    const int gateTicks = std::max(
+        1, (int) std::lround(stepTicks * arp.gateFraction));
+    const auto sequence = arpeggioSequence(notes, arp.pattern, arp.octaves,
+                                           steps, arp.seed);
+
+    std::vector<MidiNoteEvent> events;
+    for (int i = 0; i < (int) sequence.size(); ++i)
+        events.push_back({ sequence[(size_t) i], i * stepTicks,
+                           gateTicks, 100 });
     return buildMidiFileBytes(events);
 }
 

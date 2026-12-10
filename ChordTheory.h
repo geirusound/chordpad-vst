@@ -205,4 +205,38 @@ std::vector<unsigned char> buildMidiFileBytes(const std::vector<int>& notes,
                                               int lengthTicks,
                                               int velocity = 100);
 
+//==============================================================================
+/** Arpeggiator settings for a progression drag file. stepBeats is the
+    step length in quarter notes (1/16 = 0.25); gateFraction is the
+    sounding fraction of each step. */
+struct ProgressionArpSettings
+{
+    bool enabled = false;
+    ArpPattern pattern = ArpPattern::Up;
+    double stepBeats = 0.25;
+    double gateFraction = 0.5;
+    int octaves = 1;
+    std::uint32_t seed = 1;
+};
+
+/** Build a format-0, 480-PPQ Standard MIDI File holding a chord
+    progression: each chord occupies exactly one beat (480 ticks), in
+    order, using the live Rootless / Bass settings. With ARP enabled,
+    each beat instead holds that chord's arpeggio (pattern / rate /
+    gate / octaves as given; Random is one generated instance per
+    chord). Used by the SEQ mode drag export; kept JUCE-free so the
+    exact bytes can be generated and parsed in a standalone test. */
+std::vector<unsigned char> buildProgressionMidiBytes(
+    const std::vector<Chord>& chords, bool rootless, bool bassMode,
+    const ProgressionArpSettings& arp);
+
+/** Build a format-0, 480-PPQ file holding one chord arpeggiated
+    across `lengthTicks` (the single-pad drag while ARP is on).
+    Steps start every stepBeats (dotted / triplet / FREE rates
+    included); only whole steps that fit are written, each note
+    lasting gateFraction of a step. */
+std::vector<unsigned char> buildArpeggioMidiBytes(
+    const std::vector<int>& notes, int lengthTicks,
+    const ProgressionArpSettings& arp);
+
 } // namespace chordpad

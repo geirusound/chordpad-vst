@@ -128,6 +128,83 @@ private:
 };
 
 //==============================================================================
+/** SEQ slot strip: the progression slots (4 or 8, one beat each)
+    plus a labelled DRAG MIDI handle. Clicking a filled slot removes
+    it; dragging the handle past a small threshold asks the editor to
+    start an external drag of the whole progression as one .mid file.
+    The cursor slot (next to fill) gets a bright border; the slot the
+    preview is sounding gets the magenta output tint. */
+class SeqStripComponent : public juce::Component
+{
+public:
+    SeqStripComponent();
+
+    void setState(const std::array<ChordPadVSTAudioProcessor::SeqSlot,
+                                   ChordPadVSTAudioProcessor::maxSeqSlots>& slots,
+                  int slotCount, int cursor, int currentSlot);
+
+    std::function<void(int)> onSlotClicked;
+    std::function<void()> onDragRequested;
+
+    void paint(juce::Graphics&) override;
+    void mouseDown(const juce::MouseEvent&) override;
+    void mouseDrag(const juce::MouseEvent&) override;
+    void mouseUp(const juce::MouseEvent&) override;
+
+    /** Slot area / drag-handle area, in local coordinates. The top
+        row of the strip is left for the editor's SEQ controls. */
+    juce::Rectangle<int> getSlotsArea() const;
+    juce::Rectangle<int> getDragHandleArea() const;
+    juce::Rectangle<int> getSlotRect(int index) const;
+
+private:
+    std::array<ChordPadVSTAudioProcessor::SeqSlot,
+               ChordPadVSTAudioProcessor::maxSeqSlots> slots;
+    int slotCount = 4;
+    int cursor = 0;
+    int currentSlot = -1;
+    bool dragArmed = false;
+    bool dragStarted = false;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(SeqStripComponent)
+};
+
+//==============================================================================
+/** Flat rotary knob with caption + readout, in the same matte design
+    language as the chips: dark disc, hairline border, thin value arc
+    and indicator line, no gloss. Drag vertically (Shift = fine) or
+    use the mouse wheel. Value is normalised 0-1; the editor maps it
+    to rate divisions / FREE beats / gate percent. */
+class KnobComponent : public juce::Component
+{
+public:
+    KnobComponent();
+
+    void setCaption(const juce::String& text);
+    void setValueText(const juce::String& text);
+    void setNormalized(double value);
+    double getNormalized() const { return normalized; }
+
+    std::function<void(double)> onValueChanged;
+
+    void paint(juce::Graphics&) override;
+    void mouseDown(const juce::MouseEvent&) override;
+    void mouseDrag(const juce::MouseEvent&) override;
+    void mouseWheelMove(const juce::MouseEvent&,
+                        const juce::MouseWheelDetails&) override;
+
+private:
+    void setNormalizedFromUser(double value);
+
+    juce::String caption, valueText;
+    double normalized = 0.5;
+    double dragStartNormalized = 0.5;
+    int dragStartY = 0;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(KnobComponent)
+};
+
+//==============================================================================
 class ChordPadVSTAudioProcessorEditor : public juce::AudioProcessorEditor,
                                         private juce::Timer
 {
@@ -144,6 +221,10 @@ private:
     void refreshSegmentedControls();
     void applyKeyAssignFromControls();
     void startPadDrag(int index);
+    void startSeqDrag();
+    void refreshSeqStrip();
+    void refreshKnobs();
+    void setSeqMode(bool shouldBeOn);
     int dragLengthTicks() const;
 
     ChordPadVSTAudioProcessor& audioProcessor;
@@ -160,8 +241,20 @@ private:
     juce::ToggleButton bassToggle { "Bass" };
     juce::TextButton editButton { "EDIT" };
     juce::ToggleButton thruToggle { "THRU" };
+    juce::ToggleButton trigToggle { "TRIG" };
+    juce::ToggleButton seqToggle { "SEQ" };
+    juce::Label seqCaption;
+    juce::TextButton seqPlayButton { "PLAY" };
+    std::array<juce::TextButton, 2> seqCountButtons;
+    juce::TextButton seqClearButton { "CLEAR" };
+    SeqStripComponent seqStrip;
+    bool seqMode = false;
+    int lastSeqVersion = -1;
+    int lastSeqCurrentSlot = -2;
     juce::ToggleButton arpToggle { "ARP" };
-    juce::ComboBox arpPatternBox, arpRateBox, arpGateBox;
+    juce::ComboBox arpPatternBox;
+    KnobComponent arpRateKnob, arpGateKnob;
+    juce::ToggleButton arpFreeToggle { "FREE" };
     std::array<juce::TextButton, 2> arpOctaveButtons;
     juce::Label dragLengthLabel;
     std::array<juce::TextButton, 3> dragLengthButtons;
@@ -174,7 +267,8 @@ private:
     KeyboardComponent keyboard;
     PadEditorPanel padEditor;
 
-    juce::String lastDetectedName;
+    juce::String lastDisplayName;
+    bool lastDisplayActive = false;
     std::bitset<128> lastInputState, lastOutputState;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ChordPadVSTAudioProcessorEditor)

@@ -100,6 +100,17 @@ void ChordPadVSTAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
                 stopArpNote(out, 0);
                 scheduleArpFirstStep(blockStartPpq, true);
             }
+            if (seqPreviewActive)
+            {
+                // Restart the progression from slot 1 on the next
+                // host beat boundary.
+                stopSeqNotes(out, 0);
+                seqCurrentSlot.store(-1);
+                seqCurrentFilledIndex = -1;
+                seqNextSlotToPlay = 0;
+                seqNextBeatPpq = std::ceil(blockStartPpq - 1.0e-9);
+                seqBeatScheduled = true;
+            }
         }
         else
         {
@@ -111,17 +122,35 @@ void ChordPadVSTAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
     }
     else if (transportPlaying && hostPpqKnown && havePlayheadPpq
              && std::abs(blockStartPpq - lastBlockEndPpq)
-                    > arpStepPpqForRateIndex(appliedArpSettings.rateIndex) * 1.5
-             && arpSourcePad >= 0)
+                    > appliedArpSettings.stepBeats * 1.5
+             && (arpSourcePad >= 0 || seqPreviewActive))
     {
-        stopArpNote(out, 0);
-        scheduleArpFirstStep(blockStartPpq, true);
+        if (arpSourcePad >= 0)
+        {
+            stopArpNote(out, 0);
+            scheduleArpFirstStep(blockStartPpq, true);
+        }
+        if (seqPreviewActive)
+        {
+            stopSeqNotes(out, 0);
+            seqCurrentSlot.store(-1);
+            seqCurrentFilledIndex = -1;
+            seqNextSlotToPlay = 0;
+            seqNextBeatPpq = std::ceil(blockStartPpq - 1.0e-9);
+            seqBeatScheduled = true;
+        }
     }
     if (hostPpqKnown)
         havePlayheadPpq = true;
 
     // Arp control changes made in the editor since the last block.
     applyArpSettingsIfChanged(out, 0, blockStartPpq, transportPlaying);
+
+    // SEQ toggle / slot edits / preview play-stop from the editor.
+    applySeqControlChanges(out, 0, blockStartPpq, transportPlaying);
+
+    // TRIG toggle (trigger notes on/off) from the editor.
+    applyTrigChange(out, 0, blockStartPpq, transportPlaying);
 
     // ---- Collect this block's events --------------------------------------
     struct IncomingEvent { juce::MidiMessage message; int samplePosition; };
@@ -183,18 +212,23 @@ void ChordPadVSTAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
             if (msg.isNoteOn())
             {
                 const int note = msg.getNoteNumber();
-                if (note >= triggerLowNote && note <= triggerHighNote)
+                if (appliedTrig
+                    && note >= triggerLowNote && note <= triggerHighNote)
                 {
                     triggerPad(note - triggerLowNote, msg.getVelocity(), out, pos,
-                               ppqAt(pos), transportPlaying);
+                               ppqAt(pos), transportPlaying, true);
                 }
                 else
                 {
+                    // TRIG off: trigger-range notes are ordinary
+                    // notes — forwarded and detected, never firing
+                    // pads (piano-roll notes stay notes).
                     if (thru)
                         out.addEvent(msg, pos);
                     if (! heldInputNotes.test((size_t) note))
                     {
                         heldInputNotes.set((size_t) note);
+                        inputNoteChannel[(size_t) note] = msg.getChannel();
                         refreshInputNoteState(note);
                         detectionDirty = true;
                     }
@@ -203,7 +237,8 @@ void ChordPadVSTAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
             else if (msg.isNoteOff())
             {
                 const int note = msg.getNoteNumber();
-                if (note >= triggerLowNote && note <= triggerHighNote)
+                if (appliedTrig
+                    && note >= triggerLowNote && note <= triggerHighNote)
                 {
                     releasePad(note - triggerLowNote, out, pos,
                                ppqAt(pos), transportPlaying);
@@ -223,6 +258,7 @@ void ChordPadVSTAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
         }
 
         serviceArp(out, sample, nowPpq);
+        serviceSeq(out, sample, nowPpq);
     }
 
     const double blockEndPpq = ppqAt(numSamples);
@@ -246,8 +282,8 @@ ChordPadVSTAudioProcessor::readArpSettings() const
     ArpSettings settings;
     settings.enabled = arpEnabledFlag.load();
     settings.pattern = (chordpad::ArpPattern) arpPatternFlag.load();
-    settings.rateIndex = arpRateFlag.load();
-    settings.gateIndex = arpGateFlag.load();
+    settings.stepBeats = getArpStepBeats();
+    settings.gateFraction = getArpGateFraction();
     settings.octaves = arpOctavesFlag.load();
     return settings;
 }
@@ -261,6 +297,24 @@ void ChordPadVSTAudioProcessor::applyArpSettingsIfChanged(
 
     const auto previous = appliedArpSettings;
     appliedArpSettings = settings;
+
+    // The SEQ preview applies ARP settings within each beat. Rate /
+    // gate knob tweaks apply from the next step; structural changes
+    // (enable / pattern / octaves) restart the current slot cleanly
+    // rather than leaving notes from the old pattern hanging.
+    if (seqPreviewActive
+        && (settings.enabled != previous.enabled
+            || settings.pattern != previous.pattern
+            || settings.octaves != previous.octaves))
+    {
+        stopSeqNotes(out, samplePos);
+        if (seqCurrentFilledIndex >= 0)
+            seqNextSlotToPlay = seqCurrentFilledIndex;
+        seqCurrentSlot.store(-1);
+        seqCurrentFilledIndex = -1;
+        seqNextBeatPpq = transportPlaying ? std::ceil(nowPpq - 1.0e-9) : nowPpq;
+        seqBeatScheduled = true;
+    }
 
     if (settings.enabled != previous.enabled)
     {
@@ -289,21 +343,19 @@ void ChordPadVSTAudioProcessor::applyArpSettingsIfChanged(
     if (settings.pattern != previous.pattern || settings.octaves != previous.octaves)
         rebuildArpOrder();
 
-    if (settings.rateIndex != previous.rateIndex && arpStepScheduled)
+    if (settings.stepBeats != previous.stepBeats && arpStepScheduled)
     {
         // Keep the current step's phase: the next step moves to
         // last-step + new step length (immediately if already past).
-        arpNextStepPpq = arpLastStepPpq + arpStepPpqForRateIndex(settings.rateIndex);
+        arpNextStepPpq = arpLastStepPpq + settings.stepBeats;
         if (arpCurrentNote >= 0)
             arpNoteOffPpq = arpLastStepPpq
-                + arpStepPpqForRateIndex(settings.rateIndex)
-                      * arpGateFractionForIndex(settings.gateIndex);
+                + settings.stepBeats * settings.gateFraction;
     }
-    else if (settings.gateIndex != previous.gateIndex && arpCurrentNote >= 0)
+    else if (settings.gateFraction != previous.gateFraction && arpCurrentNote >= 0)
     {
         arpNoteOffPpq = arpLastStepPpq
-            + arpStepPpqForRateIndex(settings.rateIndex)
-                  * arpGateFractionForIndex(settings.gateIndex);
+            + settings.stepBeats * settings.gateFraction;
     }
 }
 
@@ -329,7 +381,7 @@ void ChordPadVSTAudioProcessor::scheduleArpFirstStep(double nowPpq,
     if (transportPlaying)
     {
         // Next grid boundary (immediate when the press lands on one).
-        const double step = arpStepPpqForRateIndex(appliedArpSettings.rateIndex);
+        const double step = appliedArpSettings.stepBeats;
         arpNextStepPpq = std::ceil((nowPpq - 1.0e-9) / step) * step;
     }
     else
@@ -368,8 +420,8 @@ void ChordPadVSTAudioProcessor::serviceArp(juce::MidiBuffer& out,
     if (! appliedArpSettings.enabled || arpSourcePad < 0 || ! arpStepScheduled)
         return;
 
-    const double stepPpq = arpStepPpqForRateIndex(appliedArpSettings.rateIndex);
-    const double gatePpq = stepPpq * arpGateFractionForIndex(appliedArpSettings.gateIndex);
+    const double stepPpq = appliedArpSettings.stepBeats;
+    const double gatePpq = stepPpq * appliedArpSettings.gateFraction;
     constexpr double eps = 1.0e-9;
 
     // Host loop / large jump: skip missed steps instead of bursting.
@@ -482,7 +534,8 @@ void ChordPadVSTAudioProcessor::releaseBlockPad(int index,
 
 void ChordPadVSTAudioProcessor::triggerPad(int index, int velocity,
                                            juce::MidiBuffer& out, int samplePos,
-                                           double pressPpq, bool transportPlaying)
+                                           double pressPpq, bool transportPlaying,
+                                           bool fromMidi)
 {
     if (index < 0 || index >= numPads)
         return;
@@ -504,18 +557,70 @@ void ChordPadVSTAudioProcessor::triggerPad(int index, int velocity,
     HeldPad held;
     held.index = index;
     held.velocity = velocity;
+    held.fromMidi = fromMidi;
+    chordpad::Chord chord;
     {
         juce::ScopedLock lock(configLock);
-        held.notes = pads[(size_t) index].soundingNotes(rootlessFlag.load(),
-                                                         bassModeFlag.load());
+        chord = pads[(size_t) index];
+        held.notes = chord.soundingNotes(rootlessFlag.load(),
+                                         bassModeFlag.load());
     }
     heldPads.push_back(held);
     padActive[(size_t) index].store(true);
+
+    // The big readout shows the pressed pad's chord, and in SEQ mode
+    // the press also appends a snapshot of the chord definition
+    // (Rootless/Bass stay live settings, applied at preview/export).
+    setDisplayChord(juce::String::fromUTF8(chord.displayName().c_str()),
+                    DisplaySource::Pad, index);
+    if (seqEnabledFlag.load())
+        appendSeqSlot(index, chord);
 
     if (appliedArpSettings.enabled)
         startArpForMostRecentPad(out, samplePos, pressPpq, transportPlaying);
     else
         soundBlockPad(held, out, samplePos);
+}
+
+void ChordPadVSTAudioProcessor::applyTrigChange(
+    juce::MidiBuffer& out, int samplePos, double nowPpq,
+    bool transportPlaying)
+{
+    const bool trig = trigFlag.load();
+    if (trig == appliedTrig)
+        return;
+    appliedTrig = trig;
+
+    if (! trig)
+    {
+        // Turning TRIG off mid-hold: pads fired by trigger notes are
+        // released now, since their note-offs will henceforth be
+        // treated as ordinary notes. Mouse-held pads keep sounding.
+        std::vector<int> toRelease;
+        for (const auto& held : heldPads)
+            if (held.fromMidi)
+                toRelease.push_back(held.index);
+        for (int index : toRelease)
+            releasePad(index, out, samplePos, nowPpq, transportPlaying);
+    }
+    else
+    {
+        // Turning TRIG on while trigger-range notes are held as
+        // ordinary notes: close them out (forwarded note-off +
+        // detection release) so nothing sticks when the keys lift.
+        for (int note = triggerLowNote; note <= triggerHighNote; ++note)
+        {
+            if (! heldInputNotes.test((size_t) note))
+                continue;
+            heldInputNotes.reset((size_t) note);
+            refreshInputNoteState(note);
+            detectionDirty = true;
+            if (thruFlag.load())
+                out.addEvent(juce::MidiMessage::noteOff(
+                                 inputNoteChannel[(size_t) note], note),
+                             samplePos);
+        }
+    }
 }
 
 void ChordPadVSTAudioProcessor::releasePad(int index, juce::MidiBuffer& out,
@@ -534,6 +639,28 @@ void ChordPadVSTAudioProcessor::releasePad(int index, juce::MidiBuffer& out,
                                   [index] (const HeldPad& h) { return h.index == index; }),
                    heldPads.end());
     padActive[(size_t) index].store(false);
+
+    // Readout: fall back to another still-held pad, else keep the
+    // released pad's chord shown dimmed.
+    {
+        juce::ScopedLock lock(displayNameLock);
+        if (displaySource == DisplaySource::Pad && displaySourcePad == index)
+        {
+            if (! heldPads.empty())
+            {
+                const int fallback = heldPads.back().index;
+                juce::ScopedLock configScopedLock(configLock);
+                displayChordName = juce::String::fromUTF8(
+                    pads[(size_t) fallback].displayName().c_str());
+                displaySourcePad = fallback;
+                displayChordActive.store(true);
+            }
+            else if (! restoreSeqDisplayLocked())
+            {
+                displayChordActive.store(false);
+            }
+        }
+    }
 
     // Fall back to another still-held pad, if there is one.
     if (wasSource)
@@ -578,6 +705,13 @@ void ChordPadVSTAudioProcessor::flushAllNotesOff(juce::MidiBuffer& out, int samp
     arpSourcePad = -1;
     arpStepScheduled = false;
     arpOrder.clear();
+    stopSeqNotes(out, samplePos);
+    seqPreviewActive = false;
+    seqBeatScheduled = false;
+    seqCurrentSlot.store(-1);
+    seqCurrentFilledIndex = -1;
+    seqPlayingFlag.store(false);
+    displayChordActive.store(false); // last chord stays, dimmed
     heldPads.clear();
 
     for (int note = 0; note < 128; ++note)
@@ -616,10 +750,408 @@ void ChordPadVSTAudioProcessor::updateDetection()
             held.push_back(note);
 
     const auto result = chordpad::detectChord(held);
-    const juce::String newName = result.valid ? juce::String(result.name()) : juce::String();
+    if (result.valid)
+    {
+        // Most recent event wins: a detected keyboard chord takes
+        // over the readout from pads / SEQ preview.
+        setDisplayChord(juce::String::fromUTF8(result.name().c_str()),
+                        DisplaySource::Input);
+    }
+    else
+    {
+        // Keys released (or no sensible chord): keep the last chord
+        // shown, dimmed, instead of snapping back to "—".
+        dimDisplayChord(DisplaySource::Input);
+    }
+}
 
-    juce::ScopedLock lock(detectedNameLock);
-    detectedName = newName;
+void ChordPadVSTAudioProcessor::setDisplayChord(const juce::String& name,
+                                                DisplaySource source,
+                                                int sourcePad)
+{
+    juce::ScopedLock lock(displayNameLock);
+    displayChordName = name;
+    displaySource = source;
+    displaySourcePad = sourcePad;
+    displayChordActive.store(true);
+}
+
+bool ChordPadVSTAudioProcessor::restoreSeqDisplayLocked()
+{
+    if (! seqPreviewActive || seqCurrentSlot.load() < 0)
+        return false;
+    const auto slots = getSeqSlots();
+    const auto& slot = slots[(size_t) seqCurrentSlot.load()];
+    if (! slot.filled)
+        return false;
+    displayChordName = juce::String::fromUTF8(
+        slot.chord.displayName().c_str());
+    displaySource = DisplaySource::Seq;
+    displaySourcePad = -1;
+    displayChordActive.store(true);
+    return true;
+}
+
+void ChordPadVSTAudioProcessor::dimDisplayChord(DisplaySource source,
+                                                int sourcePad)
+{
+    juce::ScopedLock lock(displayNameLock);
+    if (displaySource == source
+        && (source != DisplaySource::Pad || displaySourcePad == sourcePad)
+        && ! (source != DisplaySource::Seq && restoreSeqDisplayLocked()))
+        displayChordActive.store(false);
+}
+
+//==============================================================================
+// SEQ mode
+//==============================================================================
+void ChordPadVSTAudioProcessor::appendSeqSlot(int padIndex,
+                                              const chordpad::Chord& chord)
+{
+    const int count = juce::jlimit(1, maxSeqSlots, seqSlotCountFlag.load());
+    juce::ScopedLock lock(configLock);
+    const int cursor = juce::jlimit(0, count - 1, seqCursor.load());
+    seqSlots[(size_t) cursor] = { true, chord, padIndex };
+    seqCursor.store((cursor + 1) % count); // wraps, overwriting in order
+    seqVersion.fetch_add(1);
+}
+
+std::vector<std::pair<int, ChordPadVSTAudioProcessor::SeqSlot>>
+ChordPadVSTAudioProcessor::filledSeqSlots() const
+{
+    const int count = juce::jlimit(1, maxSeqSlots, seqSlotCountFlag.load());
+    std::vector<std::pair<int, SeqSlot>> filled;
+    juce::ScopedLock lock(const_cast<juce::CriticalSection&>(configLock));
+    for (int i = 0; i < count; ++i)
+        if (seqSlots[(size_t) i].filled)
+            filled.push_back({ i, seqSlots[(size_t) i] });
+    return filled;
+}
+
+std::array<ChordPadVSTAudioProcessor::SeqSlot,
+           ChordPadVSTAudioProcessor::maxSeqSlots>
+ChordPadVSTAudioProcessor::getSeqSlots() const
+{
+    juce::ScopedLock lock(const_cast<juce::CriticalSection&>(configLock));
+    return seqSlots;
+}
+
+void ChordPadVSTAudioProcessor::setSeqSlotCount(int count)
+{
+    count = count >= 8 ? 8 : 4;
+    if (seqSlotCountFlag.exchange(count) == count)
+        return;
+    {
+        juce::ScopedLock lock(configLock);
+        for (int i = count; i < maxSeqSlots; ++i)
+            seqSlots[(size_t) i] = SeqSlot {};
+        seqCursor.store(seqCursor.load() % count);
+    }
+    seqVersion.fetch_add(1);
+    seqEditVersion.fetch_add(1);
+}
+
+void ChordPadVSTAudioProcessor::clearSeq()
+{
+    {
+        juce::ScopedLock lock(configLock);
+        seqSlots.fill(SeqSlot {});
+        seqCursor.store(0);
+    }
+    seqVersion.fetch_add(1);
+    seqEditVersion.fetch_add(1);
+}
+
+void ChordPadVSTAudioProcessor::removeSeqSlot(int index)
+{
+    const int count = juce::jlimit(1, maxSeqSlots, seqSlotCountFlag.load());
+    if (index < 0 || index >= count)
+        return;
+    {
+        juce::ScopedLock lock(configLock);
+        if (! seqSlots[(size_t) index].filled)
+            return;
+        int filledBefore = 0;
+        for (int i = 0; i < count; ++i)
+            if (seqSlots[(size_t) i].filled)
+                ++filledBefore;
+        for (int i = index; i + 1 < count; ++i)
+            seqSlots[(size_t) i] = seqSlots[(size_t) (i + 1)];
+        seqSlots[(size_t) (count - 1)] = SeqSlot {};
+        // Cursor: while filling, it tracks the end; after a removal
+        // from a full sequence, the next press fills the freed end
+        // slot before wrapping back into overwrite order.
+        if (filledBefore >= count)
+            seqCursor.store(count - 1);
+        else if (seqCursor.load() > index)
+            seqCursor.store(seqCursor.load() - 1);
+    }
+    seqVersion.fetch_add(1);
+    seqEditVersion.fetch_add(1);
+}
+
+void ChordPadVSTAudioProcessor::seqNoteOn(int note, juce::MidiBuffer& out,
+                                          int samplePos)
+{
+    if (note < 0 || note > 127)
+        return;
+    if (noteRefCount[(size_t) note]++ == 0)
+    {
+        out.addEvent(juce::MidiMessage::noteOn(1, note, (juce::uint8) 100),
+                     samplePos);
+        outputNoteState[(size_t) note].store(true);
+    }
+}
+
+void ChordPadVSTAudioProcessor::seqNoteOff(int note, juce::MidiBuffer& out,
+                                           int samplePos)
+{
+    if (note < 0 || note > 127)
+        return;
+    if (--noteRefCount[(size_t) note] <= 0)
+    {
+        noteRefCount[(size_t) note] = 0;
+        out.addEvent(juce::MidiMessage::noteOff(1, note), samplePos);
+        outputNoteState[(size_t) note].store(false);
+    }
+}
+
+void ChordPadVSTAudioProcessor::stopSeqNotes(juce::MidiBuffer& out,
+                                             int samplePos)
+{
+    for (int note : seqBlockNotes)
+        seqNoteOff(note, out, samplePos);
+    seqBlockNotes.clear();
+    if (seqArpCurrentNote >= 0)
+    {
+        seqNoteOff(seqArpCurrentNote, out, samplePos);
+        seqArpCurrentNote = -1;
+    }
+    seqArpOrder.clear();
+}
+
+void ChordPadVSTAudioProcessor::startSeqPreview(double nowPpq,
+                                                bool transportPlaying)
+{
+    seqPreviewActive = true;
+    seqNextSlotToPlay = 0;
+    seqCurrentFilledIndex = -1;
+    seqCurrentSlot.store(-1);
+    seqNextBeatPpq = transportPlaying ? std::ceil(nowPpq - 1.0e-9) : nowPpq;
+    seqBeatScheduled = true;
+}
+
+void ChordPadVSTAudioProcessor::stopSeqPreview(juce::MidiBuffer& out,
+                                               int samplePos)
+{
+    stopSeqNotes(out, samplePos);
+    seqPreviewActive = false;
+    seqBeatScheduled = false;
+    seqCurrentSlot.store(-1);
+    seqCurrentFilledIndex = -1;
+    dimDisplayChord(DisplaySource::Seq);
+}
+
+void ChordPadVSTAudioProcessor::applySeqControlChanges(
+    juce::MidiBuffer& out, int samplePos, double nowPpq,
+    bool transportPlaying)
+{
+    const bool enabled = seqEnabledFlag.load();
+    if (enabled != appliedSeqEnabled)
+    {
+        appliedSeqEnabled = enabled;
+        if (! enabled)
+        {
+            // Sequence is retained for when SEQ comes back on.
+            stopSeqPreview(out, samplePos);
+            seqPlayingFlag.store(false);
+        }
+    }
+    if (! enabled)
+        return;
+
+    const int editVersion = seqEditVersion.load();
+    if (editVersion != appliedSeqEditVersion)
+    {
+        appliedSeqEditVersion = editVersion;
+        if (seqPreviewActive)
+        {
+            // Structural edit mid-preview: silence the current beat
+            // and restart the (new) sequence cleanly.
+            stopSeqNotes(out, samplePos);
+            seqCurrentSlot.store(-1);
+            seqCurrentFilledIndex = -1;
+            seqNextSlotToPlay = 0;
+            if (filledSeqSlots().empty())
+            {
+                stopSeqPreview(out, samplePos);
+                seqPlayingFlag.store(false);
+            }
+            else
+            {
+                seqNextBeatPpq = transportPlaying
+                                     ? std::ceil(nowPpq - 1.0e-9)
+                                     : nowPpq;
+                seqBeatScheduled = true;
+            }
+        }
+    }
+
+    const bool wantPlay = seqPlayingFlag.load();
+    if (wantPlay && ! seqPreviewActive)
+    {
+        if (filledSeqSlots().empty())
+            seqPlayingFlag.store(false);
+        else
+            startSeqPreview(nowPpq, transportPlaying);
+    }
+    else if (! wantPlay && seqPreviewActive)
+    {
+        stopSeqPreview(out, samplePos);
+    }
+}
+
+void ChordPadVSTAudioProcessor::serviceSeq(juce::MidiBuffer& out,
+                                           int samplePos, double nowPpq)
+{
+    if (! seqPreviewActive || ! seqBeatScheduled)
+        return;
+
+    constexpr double eps = 1.0e-9;
+    const double stepPpq = appliedArpSettings.stepBeats;
+
+    // Host loop / long gap: skip whole missed beats instead of
+    // bursting through them in one sample.
+    if (seqNextBeatPpq < nowPpq - 1.0)
+    {
+        const auto missed = (long long) std::floor(nowPpq - seqNextBeatPpq);
+        seqNextSlotToPlay += (int) missed;
+        seqNextBeatPpq += (double) missed;
+        stopSeqNotes(out, samplePos);
+    }
+    // Likewise skip missed arp steps inside the current beat.
+    if (! seqArpOrder.empty() && seqArpNextStepPpq < seqBeatEndPpq - eps
+        && seqArpNextStepPpq < nowPpq - stepPpq)
+    {
+        const auto missed = (long long) std::floor(
+            (nowPpq - seqArpNextStepPpq) / stepPpq);
+        seqArpStepCounter += missed;
+        seqArpNextStepPpq += (double) missed * stepPpq;
+        if (seqArpCurrentNote >= 0 && seqArpNoteOffPpq <= nowPpq + eps)
+        {
+            seqNoteOff(seqArpCurrentNote, out, samplePos);
+            seqArpCurrentNote = -1;
+        }
+    }
+
+    // Arp gate note-off inside the beat.
+    if (seqArpCurrentNote >= 0 && seqArpNoteOffPpq <= nowPpq + eps
+        && seqArpNoteOffPpq <= seqNextBeatPpq + eps)
+    {
+        seqNoteOff(seqArpCurrentNote, out, samplePos);
+        seqArpCurrentNote = -1;
+    }
+
+    while (seqPreviewActive && seqBeatScheduled)
+    {
+        if (seqNextBeatPpq <= nowPpq + eps)
+        {
+            // ---- Start the next beat ----------------------------------
+            stopSeqNotes(out, samplePos);
+            const auto filled = filledSeqSlots();
+            if (filled.empty())
+            {
+                stopSeqPreview(out, samplePos);
+                seqPlayingFlag.store(false);
+                return;
+            }
+
+            const int filledIndex = ((seqNextSlotToPlay % (int) filled.size())
+                                     + (int) filled.size())
+                                    % (int) filled.size();
+            const auto& slot = filled[(size_t) filledIndex].second;
+            seqCurrentFilledIndex = filledIndex;
+            seqCurrentSlot.store(filled[(size_t) filledIndex].first);
+            seqNextSlotToPlay = filledIndex + 1;
+
+            const double beatStart = seqNextBeatPpq;
+            seqBeatEndPpq = beatStart + 1.0;
+            seqNextBeatPpq = seqBeatEndPpq;
+
+            // The readout follows the sounding slot.
+            setDisplayChord(
+                juce::String::fromUTF8(slot.chord.displayName().c_str()),
+                DisplaySource::Seq);
+
+            const auto notes = slot.chord.soundingNotes(rootlessFlag.load(),
+                                                        bassModeFlag.load());
+            if (appliedArpSettings.enabled)
+            {
+                seqArpOrder = chordpad::arpeggioOrder(
+                    notes, appliedArpSettings.pattern,
+                    appliedArpSettings.octaves);
+                seqArpStepCounter = 0;
+                seqArpPreviousRandomNote = -1;
+                seqArpNextStepPpq = beatStart;
+            }
+            else
+            {
+                seqBlockNotes = notes;
+                for (int note : seqBlockNotes)
+                    seqNoteOn(note, out, samplePos);
+            }
+            continue;
+        }
+
+        if (! seqArpOrder.empty() && seqArpNextStepPpq <= nowPpq + eps
+            && seqArpNextStepPpq < seqBeatEndPpq - eps)
+        {
+            // ---- One arp step inside the beat -------------------------
+            if (seqArpCurrentNote >= 0)
+            {
+                seqNoteOff(seqArpCurrentNote, out, samplePos);
+                seqArpCurrentNote = -1;
+            }
+
+            int note = -1;
+            if (appliedArpSettings.pattern == chordpad::ArpPattern::Random)
+            {
+                if (seqArpOrder.size() == 1)
+                {
+                    note = seqArpOrder[0];
+                }
+                else
+                {
+                    std::uniform_int_distribution<size_t> pick(
+                        0, seqArpOrder.size() - 1);
+                    do { note = seqArpOrder[pick(arpRng)]; }
+                    while (note == seqArpPreviousRandomNote);
+                }
+                seqArpPreviousRandomNote = note;
+            }
+            else
+            {
+                note = seqArpOrder[(size_t) (seqArpStepCounter
+                                             % (long long) seqArpOrder.size())];
+            }
+
+            if (note >= 0 && note <= 127)
+            {
+                seqNoteOn(note, out, samplePos);
+                seqArpCurrentNote = note;
+            }
+
+            const double gatePpq = stepPpq
+                * appliedArpSettings.gateFraction;
+            seqArpNoteOffPpq = std::min(seqArpNextStepPpq + gatePpq,
+                                        seqBeatEndPpq);
+            seqArpNextStepPpq += stepPpq;
+            ++seqArpStepCounter;
+            continue;
+        }
+
+        break;
+    }
 }
 
 //==============================================================================
@@ -649,10 +1181,10 @@ void ChordPadVSTAudioProcessor::applyKeyAssign(int keyRoot, bool minor, bool jaz
     }
 }
 
-juce::String ChordPadVSTAudioProcessor::getDetectedChordName() const
+juce::String ChordPadVSTAudioProcessor::getDisplayChordName() const
 {
-    juce::ScopedLock lock(const_cast<juce::CriticalSection&>(detectedNameLock));
-    return detectedName;
+    juce::ScopedLock lock(const_cast<juce::CriticalSection&>(displayNameLock));
+    return displayChordName;
 }
 
 //==============================================================================
