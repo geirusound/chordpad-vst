@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <map>
+#include <random>
 
 namespace chordpad
 {
@@ -485,6 +486,189 @@ DetectionResult detectChord(const std::vector<int>& heldMidiNotes)
     result.root = bestRoot;
     result.suffix = bestSuffix;
     return result;
+}
+
+//==============================================================================
+std::vector<int> arpeggioPool(const std::vector<int>& notes, int octaves)
+{
+    std::vector<int> pool;
+    const int range = std::max(1, std::min(2, octaves));
+    for (int octave = 0; octave < range; ++octave)
+        for (int note : notes)
+        {
+            const int expanded = note + octave * 12;
+            if (expanded >= 0 && expanded <= 127)
+                pool.push_back(expanded);
+        }
+    std::sort(pool.begin(), pool.end());
+    pool.erase(std::unique(pool.begin(), pool.end()), pool.end());
+    return pool;
+}
+
+std::vector<int> arpeggioOrder(const std::vector<int>& notes,
+                               ArpPattern pattern, int octaves)
+{
+    auto pool = arpeggioPool(notes, octaves);
+    if (pool.size() < 2)
+        return pool;
+
+    switch (pattern)
+    {
+        case ArpPattern::Down:
+            std::reverse(pool.begin(), pool.end());
+            return pool;
+        case ArpPattern::UpDown:
+        {
+            auto order = pool;
+            for (int i = (int) pool.size() - 2; i >= 1; --i)
+                order.push_back(pool[(size_t) i]);
+            return order;
+        }
+        case ArpPattern::Up:
+        case ArpPattern::Random:
+        default:
+            return pool;
+    }
+}
+
+std::vector<int> arpeggioSequence(const std::vector<int>& notes,
+                                  ArpPattern pattern, int octaves,
+                                  int steps, std::uint32_t seed)
+{
+    std::vector<int> sequence;
+    if (steps <= 0)
+        return sequence;
+
+    if (pattern != ArpPattern::Random)
+    {
+        const auto order = arpeggioOrder(notes, pattern, octaves);
+        if (order.empty())
+            return sequence;
+        for (int i = 0; i < steps; ++i)
+            sequence.push_back(order[(size_t) i % order.size()]);
+        return sequence;
+    }
+
+    const auto pool = arpeggioPool(notes, octaves);
+    if (pool.empty())
+        return sequence;
+
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<size_t> pick(0, pool.size() - 1);
+    int previous = -1;
+    for (int i = 0; i < steps; ++i)
+    {
+        int note = pool[pick(rng)];
+        while (pool.size() > 1 && note == previous)
+            note = pool[pick(rng)];
+        sequence.push_back(note);
+        previous = note;
+    }
+    return sequence;
+}
+
+//==============================================================================
+std::vector<unsigned char> buildMidiFileBytes(
+    const std::vector<MidiNoteEvent>& events)
+{
+    struct TimedMessage
+    {
+        int tick;
+        bool isNoteOn;
+        int note;
+        int velocity;
+    };
+
+    std::vector<TimedMessage> messages;
+    for (const auto& event : events)
+    {
+        if (event.note < 0 || event.note > 127)
+            continue;
+        const int start = std::max(0, event.startTicks);
+        const int length = std::max(1, event.lengthTicks);
+        messages.push_back({ start, true, event.note, event.velocity });
+        messages.push_back({ start + length, false, event.note, 0 });
+    }
+    std::sort(messages.begin(), messages.end(),
+              [] (const TimedMessage& a, const TimedMessage& b)
+              {
+                  if (a.tick != b.tick) return a.tick < b.tick;
+                  if (a.isNoteOn != b.isNoteOn) return ! a.isNoteOn; // offs first
+                  return a.note < b.note;
+              });
+
+    // Variable-length quantity (MIDI delta time), most significant
+    // group first, continuation bit on all but the last byte.
+    auto appendVLQ = [] (std::vector<unsigned char>& out, unsigned int value)
+    {
+        unsigned char groups[5];
+        int count = 0;
+        groups[count++] = (unsigned char) (value & 0x7f);
+        value >>= 7;
+        while (value > 0 && count < 5)
+        {
+            groups[count++] = (unsigned char) ((value & 0x7f) | 0x80);
+            value >>= 7;
+        }
+        while (count > 0)
+            out.push_back(groups[--count]);
+    };
+
+    std::vector<unsigned char> track;
+    int lastTick = 0;
+    for (const auto& message : messages)
+    {
+        appendVLQ(track, (unsigned int) std::max(0, message.tick - lastTick));
+        lastTick = message.tick;
+        track.push_back(message.isNoteOn ? 0x90 : 0x80); // channel 1
+        track.push_back((unsigned char) message.note);
+        track.push_back(message.isNoteOn
+                            ? (unsigned char) std::max(1, std::min(127, message.velocity))
+                            : (unsigned char) 0);
+    }
+    appendVLQ(track, 0);
+    track.push_back(0xff);                 // meta: End-of-Track
+    track.push_back(0x2f);
+    track.push_back(0x00);
+
+    std::vector<unsigned char> file;
+    auto appendText = [&file] (const char* text)
+    {
+        while (*text != '\0')
+            file.push_back((unsigned char) *text++);
+    };
+    auto appendU32 = [&file] (unsigned int value)
+    {
+        file.push_back((unsigned char) (value >> 24));
+        file.push_back((unsigned char) (value >> 16));
+        file.push_back((unsigned char) (value >> 8));
+        file.push_back((unsigned char) value);
+    };
+    auto appendU16 = [&file] (unsigned int value)
+    {
+        file.push_back((unsigned char) (value >> 8));
+        file.push_back((unsigned char) value);
+    };
+
+    appendText("MThd");
+    appendU32(6);
+    appendU16(0);                          // format 0
+    appendU16(1);                          // one track
+    appendU16(480);                        // 480 PPQ
+    appendText("MTrk");
+    appendU32((unsigned int) track.size());
+    file.insert(file.end(), track.begin(), track.end());
+    return file;
+}
+
+std::vector<unsigned char> buildMidiFileBytes(const std::vector<int>& notes,
+                                              int lengthTicks,
+                                              int velocity)
+{
+    std::vector<MidiNoteEvent> events;
+    for (int note : notes)
+        events.push_back({ note, 0, std::max(1, lengthTicks), velocity });
+    return buildMidiFileBytes(events);
 }
 
 } // namespace chordpad

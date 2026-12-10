@@ -11,6 +11,7 @@
 // escapes so the source survives any compiler source-charset setting.
 
 #include <array>
+#include <cstdint>
 #include <set>
 #include <string>
 #include <vector>
@@ -149,5 +150,59 @@ struct DetectionResult
     If the lowest note is not the root, the name gets a "/X" slash.
     Returns valid == false when nothing sensible matches. */
 DetectionResult detectChord(const std::vector<int>& heldMidiNotes);
+
+//==============================================================================
+
+//==============================================================================
+/** Arpeggiator pattern. Random is generated step-by-step by the
+    caller (or by arpeggioSequence for a fixed-length drag file). */
+enum class ArpPattern : int
+{
+    Up = 0, Down, UpDown, Random
+};
+
+/** The arpeggiator's note pool: the chord's sounding notes sorted
+    ascending, de-duplicated, and expanded by whole octaves when
+    `octaves` is 2 (notes above MIDI 127 are dropped). */
+std::vector<int> arpeggioPool(const std::vector<int>& notes, int octaves);
+
+/** The repeating step order for Up / Down / UpDown. UpDown does not
+    repeat either endpoint. For Random this returns the pool itself;
+    use arpeggioSequence to generate a concrete run. */
+std::vector<int> arpeggioOrder(const std::vector<int>& notes,
+                               ArpPattern pattern, int octaves);
+
+/** A concrete run of `steps` arpeggiator notes. Random runs avoid an
+    immediate repeat when the pool has more than one note and are
+    reproducible for a given seed (the drag file is one instance). */
+std::vector<int> arpeggioSequence(const std::vector<int>& notes,
+                                  ArpPattern pattern, int octaves,
+                                  int steps, std::uint32_t seed = 1);
+
+/** One note in a drag-to-paste MIDI file, in 480-PPQ ticks. */
+struct MidiNoteEvent
+{
+    int note = 60;
+    int startTicks = 0;
+    int lengthTicks = 480;
+    int velocity = 100;
+};
+
+/** Build a format-0, 480-PPQ Standard MIDI File from timed notes.
+    Note-offs are ordered before note-ons at the same tick, so a
+    repeated pitch at 100% gate re-articulates cleanly. */
+std::vector<unsigned char> buildMidiFileBytes(
+    const std::vector<MidiNoteEvent>& events);
+
+/** Build a Standard MIDI File (format 0, one track, 480 PPQ) holding
+    `notes` as a single chord: all note-ons at tick 0 on channel 1 with
+    `velocity`, all note-offs `lengthTicks` later, then End-of-Track.
+    Used by the editor's pad drag-and-drop, which hands the bytes to a
+    temporary .mid file the user can drop into a DAW. Kept JUCE-free
+    (here, rather than in the editor) so the exact bytes the plugin
+    writes can be generated and parsed in a standalone test. */
+std::vector<unsigned char> buildMidiFileBytes(const std::vector<int>& notes,
+                                              int lengthTicks,
+                                              int velocity = 100);
 
 } // namespace chordpad

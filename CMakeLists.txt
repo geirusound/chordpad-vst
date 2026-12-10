@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(ChordPadVST VERSION 0.1.0)
+project(ChordPadVST VERSION 0.3.0)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -30,7 +30,7 @@ juce_add_plugin(ChordPadVST
     PLUGIN_MANUFACTURER_CODE Gamu
     PLUGIN_CODE             ChPd
     FORMATS                 VST3 Standalone
-    PRODUCT_NAME            "ChordPad"
+    PRODUCT_NAME            "PAD MAN"
     IS_SYNTH                  TRUE
     NEEDS_MIDI_INPUT          TRUE
     NEEDS_MIDI_OUTPUT         TRUE
