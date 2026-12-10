@@ -185,7 +185,7 @@ struct MidiNoteEvent
     int note = 60;
     int startTicks = 0;
     int lengthTicks = 480;
-    int velocity = 100;
+    int velocity = 110;
 };
 
 /** Build a format-0, 480-PPQ Standard MIDI File from timed notes.
@@ -203,7 +203,7 @@ std::vector<unsigned char> buildMidiFileBytes(
     writes can be generated and parsed in a standalone test. */
 std::vector<unsigned char> buildMidiFileBytes(const std::vector<int>& notes,
                                               int lengthTicks,
-                                              int velocity = 100);
+                                              int velocity = 110);
 
 //==============================================================================
 /** Arpeggiator settings for a progression drag file. stepBeats is the
@@ -216,6 +216,7 @@ struct ProgressionArpSettings
     double stepBeats = 0.25;
     double gateFraction = 0.5;
     int octaves = 1;
+    int velocity = 110;   // note velocity for every written note
     std::uint32_t seed = 1;
 };
 

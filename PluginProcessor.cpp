@@ -464,10 +464,9 @@ void ChordPadVSTAudioProcessor::serviceArp(juce::MidiBuffer& out,
             note = arpOrder[(size_t) (arpStepCounter % (long long) arpOrder.size())];
         }
 
-        int velocity = 100;
-        for (const auto& held : heldPads)
-            if (held.index == arpSourcePad)
-                velocity = held.velocity;
+        // Live VEL knob value, so turning it mid-hold takes effect
+        // from the next step.
+        const int velocity = velocityFlag.load();
 
         if (note >= 0 && note <= 127)
         {
@@ -532,7 +531,7 @@ void ChordPadVSTAudioProcessor::releaseBlockPad(int index,
     activePadNotes[(size_t) index].clear();
 }
 
-void ChordPadVSTAudioProcessor::triggerPad(int index, int velocity,
+void ChordPadVSTAudioProcessor::triggerPad(int index, int /*velocity*/,
                                            juce::MidiBuffer& out, int samplePos,
                                            double pressPpq, bool transportPlaying,
                                            bool fromMidi)
@@ -556,7 +555,9 @@ void ChordPadVSTAudioProcessor::triggerPad(int index, int velocity,
 
     HeldPad held;
     held.index = index;
-    held.velocity = velocity;
+    // Pad velocity comes from the VEL knob, whether the pad was
+    // clicked or fired by a trigger note.
+    held.velocity = velocityFlag.load();
     held.fromMidi = fromMidi;
     chordpad::Chord chord;
     {
@@ -667,7 +668,7 @@ void ChordPadVSTAudioProcessor::releasePad(int index, juce::MidiBuffer& out,
         startArpForMostRecentPad(out, samplePos, releasePpq, transportPlaying);
 }
 
-void ChordPadVSTAudioProcessor::guiKeyNoteOn(int midiNote, int velocity,
+void ChordPadVSTAudioProcessor::guiKeyNoteOn(int midiNote, int /*velocity*/,
                                              juce::MidiBuffer& out, int samplePos)
 {
     if (midiNote < 0 || midiNote > 127 || heldGuiNotes.test((size_t) midiNote))
@@ -676,7 +677,11 @@ void ChordPadVSTAudioProcessor::guiKeyNoteOn(int midiNote, int velocity,
     heldGuiNotes.set((size_t) midiNote);
     refreshInputNoteState(midiNote);
     detectionDirty = true;
-    out.addEvent(juce::MidiMessage::noteOn(1, midiNote, (juce::uint8) velocity), samplePos);
+    // On-screen keyboard velocity comes from the VEL knob (hardware
+    // keyboard notes forwarded by THRU keep their own velocity).
+    out.addEvent(juce::MidiMessage::noteOn(
+                     1, midiNote, (juce::uint8) velocityFlag.load()),
+                 samplePos);
 }
 
 void ChordPadVSTAudioProcessor::guiKeyNoteOff(int midiNote,
@@ -890,6 +895,49 @@ void ChordPadVSTAudioProcessor::removeSeqSlot(int index)
     seqEditVersion.fetch_add(1);
 }
 
+void ChordPadVSTAudioProcessor::moveSeqSlot(int fromIndex, int toIndex)
+{
+    const int count = juce::jlimit(1, maxSeqSlots, seqSlotCountFlag.load());
+    if (fromIndex < 0 || fromIndex >= count
+        || toIndex < 0 || toIndex >= count || fromIndex == toIndex)
+        return;
+    {
+        juce::ScopedLock lock(configLock);
+        if (! seqSlots[(size_t) fromIndex].filled
+            || ! seqSlots[(size_t) toIndex].filled)
+            return;
+        const auto moved = seqSlots[(size_t) fromIndex];
+        if (fromIndex < toIndex)
+            for (int i = fromIndex; i < toIndex; ++i)
+                seqSlots[(size_t) i] = seqSlots[(size_t) (i + 1)];
+        else
+            for (int i = fromIndex; i > toIndex; --i)
+                seqSlots[(size_t) i] = seqSlots[(size_t) (i - 1)];
+        seqSlots[(size_t) toIndex] = moved;
+
+        // Keep the preview highlight and the fill cursor pointing at
+        // the same chords after the permutation.
+        auto remap = [fromIndex, toIndex] (int index)
+        {
+            if (index == fromIndex)
+                return toIndex;
+            if (fromIndex < index && index <= toIndex)
+                return index - 1;
+            if (toIndex <= index && index < fromIndex)
+                return index + 1;
+            return index;
+        };
+        if (seqCurrentSlot.load() >= 0)
+            seqCurrentSlot.store(remap(seqCurrentSlot.load()));
+        seqCursor.store(remap(seqCursor.load()));
+    }
+    // Deliberately no seqEditVersion bump: a running preview keeps
+    // sounding the current beat (no stuck notes) and picks up the
+    // new order from the next beat, since it re-reads the filled
+    // slots every beat.
+    seqVersion.fetch_add(1);
+}
+
 void ChordPadVSTAudioProcessor::seqNoteOn(int note, juce::MidiBuffer& out,
                                           int samplePos)
 {
@@ -897,7 +945,8 @@ void ChordPadVSTAudioProcessor::seqNoteOn(int note, juce::MidiBuffer& out,
         return;
     if (noteRefCount[(size_t) note]++ == 0)
     {
-        out.addEvent(juce::MidiMessage::noteOn(1, note, (juce::uint8) 100),
+        out.addEvent(juce::MidiMessage::noteOn(
+                         1, note, (juce::uint8) velocityFlag.load()),
                      samplePos);
         outputNoteState[(size_t) note].store(true);
     }

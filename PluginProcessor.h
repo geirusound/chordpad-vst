@@ -162,6 +162,17 @@ public:
     int getArpOctaves() const { return arpOctavesFlag.load(); }
     void setArpOctaves(int octaves) { arpOctavesFlag.store(juce::jlimit(1, 2, octaves)); }
 
+    /** Note velocity (VEL knob, 1-127, default 110) for everything
+        PAD MAN itself plays or writes: pads, arpeggiator, SEQ
+        preview, on-screen keyboard, drag-exported .mid files.
+        THRU-forwarded hardware-keyboard notes keep their own
+        velocity and are not affected. */
+    int getVelocity() const { return velocityFlag.load(); }
+    void setVelocity(int velocity)
+    {
+        velocityFlag.store(juce::jlimit(1, 127, velocity));
+    }
+
     static double arpStepPpqForRateIndex(int index)
     {
         static constexpr double steps[numArpRates] = {
@@ -219,6 +230,11 @@ public:
     void clearSeq();
     /** Remove a filled slot; later slots shift left. */
     void removeSeqSlot(int index);
+    /** Move a filled slot to a new position, shifting the slots in
+        between. Unlike remove/clear this does not restart a running
+        preview: the current beat finishes and the new order takes
+        over from the next beat. */
+    void moveSeqSlot(int fromIndex, int toIndex);
 
     // Display state for the editor (polled from a timer).
     bool isPadActive(int index) const { return padActive[(size_t) index].load(); }
@@ -249,6 +265,7 @@ private:
     std::atomic<double> arpFreeBeatsFlag { 0.25 };
     std::atomic<int> arpGatePercentFlag { 50 };
     std::atomic<int> arpOctavesFlag { 1 };
+    std::atomic<int> velocityFlag { 110 };
     std::atomic<bool> seqEnabledFlag { false };
     std::atomic<int> seqSlotCountFlag { 4 };
     std::atomic<bool> seqPlayingFlag { false };

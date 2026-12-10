@@ -697,7 +697,7 @@ std::vector<unsigned char> buildProgressionMidiBytes(
         if (! arp.enabled)
         {
             for (int note : notes)
-                events.push_back({ note, beatStart, ticksPerBeat, 100 });
+                events.push_back({ note, beatStart, ticksPerBeat, arp.velocity });
         }
         else
         {
@@ -714,7 +714,7 @@ std::vector<unsigned char> buildProgressionMidiBytes(
                 const int length = std::min(gateTicks,
                                             ticksPerBeat - start);
                 events.push_back({ sequence[(size_t) s],
-                                   beatStart + start, length, 100 });
+                                   beatStart + start, length, arp.velocity });
             }
         }
     }
@@ -736,7 +736,7 @@ std::vector<unsigned char> buildArpeggioMidiBytes(
     std::vector<MidiNoteEvent> events;
     for (int i = 0; i < (int) sequence.size(); ++i)
         events.push_back({ sequence[(size_t) i], i * stepTicks,
-                           gateTicks, 100 });
+                           gateTicks, arp.velocity });
     return buildMidiFileBytes(events);
 }
 

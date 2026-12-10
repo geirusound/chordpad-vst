@@ -129,11 +129,16 @@ private:
 
 //==============================================================================
 /** SEQ slot strip: the progression slots (4 or 8, one beat each)
-    plus a labelled DRAG MIDI handle. Clicking a filled slot removes
-    it; dragging the handle past a small threshold asks the editor to
-    start an external drag of the whole progression as one .mid file.
-    The cursor slot (next to fill) gets a bright border; the slot the
-    preview is sounding gets the magenta output tint. */
+    plus a labelled DRAG MIDI handle. A plain click on a filled slot
+    removes it (decided on mouse-up); dragging a filled slot
+    sideways reorders the progression in place — the grabbed slot
+    follows the mouse, the others shift to preview the new order,
+    and dropping commits (dropping outside the strip cancels).
+    Dragging the DRAG MIDI handle past a small threshold asks the
+    editor to start an external drag of the whole progression as
+    one .mid file. The cursor slot (next to fill) gets a bright
+    border; the slot the preview is sounding gets the magenta
+    output tint. */
 class SeqStripComponent : public juce::Component
 {
 public:
@@ -144,12 +149,15 @@ public:
                   int slotCount, int cursor, int currentSlot);
 
     std::function<void(int)> onSlotClicked;
+    std::function<void(int, int)> onSlotMoved;
     std::function<void()> onDragRequested;
 
     void paint(juce::Graphics&) override;
     void mouseDown(const juce::MouseEvent&) override;
     void mouseDrag(const juce::MouseEvent&) override;
     void mouseUp(const juce::MouseEvent&) override;
+    void mouseMove(const juce::MouseEvent&) override;
+    void mouseExit(const juce::MouseEvent&) override;
 
     /** Slot area / drag-handle area, in local coordinates. The top
         row of the strip is left for the editor's SEQ controls. */
@@ -165,6 +173,19 @@ private:
     int currentSlot = -1;
     bool dragArmed = false;
     bool dragStarted = false;
+    /** Filled slot pressed and not yet released: removed on mouse-up
+        only if the press stayed a plain click; dragging it sideways
+        past the threshold turns the press into a reorder instead. */
+    int pressedSlot = -1;
+    bool reordering = false;
+    int dragTargetIndex = -1; // where the grabbed slot would land
+    int dragMouseX = 0;
+    int grabOffsetX = 0;      // mouse x within the grabbed slot
+
+    bool anySlotFilled() const;
+    int filledCount() const;
+    int targetIndexForX(int mouseX) const;
+    void updateCursor(juce::Point<int> position);
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(SeqStripComponent)
 };
@@ -253,7 +274,7 @@ private:
     int lastSeqCurrentSlot = -2;
     juce::ToggleButton arpToggle { "ARP" };
     juce::ComboBox arpPatternBox;
-    KnobComponent arpRateKnob, arpGateKnob;
+    KnobComponent arpRateKnob, arpGateKnob, velKnob;
     juce::ToggleButton arpFreeToggle { "FREE" };
     std::array<juce::TextButton, 2> arpOctaveButtons;
     juce::Label dragLengthLabel;

@@ -536,8 +536,11 @@ juce::Rectangle<float> KeyboardComponent::getKeyRect(int midiNote) const
         return { inner.getX() + whitesBelow * whiteW, inner.getY(),
                  whiteW, inner.getHeight() };
 
+    // whitesBelow counts the white key under this black key (e.g. C
+    // for C#), so the black key centres on the boundary at
+    // whitesBelow * whiteW, between that white and the next.
     const float blackW = whiteW * 0.62f;
-    return { inner.getX() + (whitesBelow + 1) * whiteW - blackW * 0.5f,
+    return { inner.getX() + whitesBelow * whiteW - blackW * 0.5f,
              inner.getY(), blackW, inner.getHeight() * 0.62f };
 }
 
@@ -634,7 +637,7 @@ void KnobComponent::paint(juce::Graphics& g)
 {
     const auto bounds = getLocalBounds().toFloat();
     const float radius = 13.0f;
-    const juce::Point<float> centre(16.0f, bounds.getCentreY());
+    const juce::Point<float> centre(14.0f, bounds.getCentreY());
     const auto disc = juce::Rectangle<float>(centre.x - radius,
                                              centre.y - radius,
                                              radius * 2.0f, radius * 2.0f);
@@ -675,12 +678,12 @@ void KnobComponent::paint(juce::Graphics& g)
 
     g.setColour(dimTextColour);
     g.setFont(uiFont(8.0f, true, 0.14f));
-    g.drawText(caption, bounds.withTrimmedLeft(32.0f).withHeight(12.0f)
+    g.drawText(caption, bounds.withTrimmedLeft(28.0f).withHeight(12.0f)
                             .translated(0.0f, 1.0f),
                juce::Justification::bottomLeft, false);
     g.setColour(textColour);
     g.setFont(uiFont(11.5f, true));
-    g.drawText(valueText, bounds.withTrimmedLeft(32.0f).withTrimmedTop(13.0f),
+    g.drawText(valueText, bounds.withTrimmedLeft(28.0f).withTrimmedTop(13.0f),
                juce::Justification::topLeft, false);
 }
 
@@ -761,22 +764,41 @@ void SeqStripComponent::paint(juce::Graphics& g)
     g.setFont(uiFont(11.0f, true, 0.12f));
     g.drawText("DRAG MIDI", handle, juce::Justification::centred, false);
 
+    // While reordering, slots are drawn in preview order: the
+    // grabbed slot leaves its place, the others shift to show where
+    // everything will land, and the grabbed slot itself floats
+    // under the mouse on top.
+    std::vector<int> displayOrder;
     for (int i = 0; i < slotCount; ++i)
+        displayOrder.push_back(i);
+    if (reordering && pressedSlot >= 0 && dragTargetIndex >= 0)
     {
-        const auto& slot = slots[(size_t) i];
-        const auto rect = getSlotRect(i).toFloat();
-        const bool isCurrent = i == currentSlot;
-        const bool isCursor = i == cursor;
+        displayOrder.erase(displayOrder.begin() + pressedSlot);
+        displayOrder.insert(displayOrder.begin() + dragTargetIndex,
+                            pressedSlot);
+    }
+
+    auto drawSlot = [&] (int sourceIndex, juce::Rectangle<float> rect,
+                         int positionLabel, bool isGrabbed)
+    {
+        const auto& slot = slots[(size_t) sourceIndex];
+        const bool isCurrent = sourceIndex == currentSlot;
+        const bool isCursor = sourceIndex == cursor && ! reordering;
 
         g.setColour(slot.filled ? padFaceColour : chipColour);
         g.fillRoundedRectangle(rect, cornerRadius);
-        if (isCurrent)
+        if (isCurrent || isGrabbed)
         {
-            g.setColour(outputColour.withAlpha(0.30f));
+            g.setColour(outputColour.withAlpha(isGrabbed ? 0.22f : 0.30f));
             g.fillRoundedRectangle(rect, cornerRadius);
         }
 
-        if (isCurrent)
+        if (isGrabbed)
+        {
+            g.setColour(textColour);
+            g.drawRoundedRectangle(rect.reduced(1.0f), cornerRadius, 2.0f);
+        }
+        else if (isCurrent)
         {
             g.setColour(outputColour);
             g.drawRoundedRectangle(rect.reduced(1.0f), cornerRadius, 2.0f);
@@ -794,7 +816,7 @@ void SeqStripComponent::paint(juce::Graphics& g)
 
         g.setColour(dimTextColour);
         g.setFont(uiFont(9.0f, false, 0.08f));
-        g.drawText(juce::String(i + 1), rect.reduced(8.0f, 5.0f),
+        g.drawText(juce::String(positionLabel + 1), rect.reduced(8.0f, 5.0f),
                    juce::Justification::topLeft, false);
 
         if (slot.filled)
@@ -811,23 +833,116 @@ void SeqStripComponent::paint(juce::Graphics& g)
             g.drawText(juce::String::fromUTF8("\xe2\x80\x94"), rect,
                        juce::Justification::centred, false);
         }
+    };
+
+    for (int position = 0; position < slotCount; ++position)
+    {
+        const int source = displayOrder[(size_t) position];
+        if (reordering && source == pressedSlot)
+            continue; // drawn floating below
+        drawSlot(source, getSlotRect(position).toFloat(), position, false);
     }
+
+    if (reordering && pressedSlot >= 0 && dragTargetIndex >= 0)
+    {
+        // Insertion indicator at the landing position.
+        const auto targetRect = getSlotRect(dragTargetIndex).toFloat();
+        g.setColour(outputColour);
+        g.fillRect(targetRect.getX() - 3.0f, targetRect.getY() - 2.0f,
+                   2.0f, targetRect.getHeight() + 4.0f);
+
+        // The grabbed slot, following the mouse within the strip.
+        const auto area = getSlotsArea();
+        auto floating = getSlotRect(pressedSlot);
+        floating.setX(juce::jlimit(area.getX(),
+                                   area.getRight() - floating.getWidth(),
+                                   dragMouseX - grabOffsetX));
+        drawSlot(pressedSlot, floating.toFloat(), dragTargetIndex, true);
+    }
+}
+
+bool SeqStripComponent::anySlotFilled() const
+{
+    return filledCount() > 0;
+}
+
+int SeqStripComponent::filledCount() const
+{
+    int count = 0;
+    for (int i = 0; i < slotCount; ++i)
+        if (slots[(size_t) i].filled)
+            ++count;
+    return count;
+}
+
+int SeqStripComponent::targetIndexForX(int mouseX) const
+{
+    // Nearest filled-slot position by slot centre, so the grabbed
+    // slot lands where it visually overlaps most.
+    const int filled = filledCount();
+    int best = 0;
+    int bestDistance = std::numeric_limits<int>::max();
+    for (int i = 0; i < filled; ++i)
+    {
+        const int distance = std::abs(getSlotRect(i).getCentreX() - mouseX);
+        if (distance < bestDistance)
+        {
+            bestDistance = distance;
+            best = i;
+        }
+    }
+    return best;
+}
+
+void SeqStripComponent::updateCursor(juce::Point<int> position)
+{
+    // Filled slots can be grabbed to reorder; the handle can be
+    // grabbed to export. Show a hand over both.
+    bool grabbable = anySlotFilled()
+                     && getDragHandleArea().contains(position);
+    for (int i = 0; i < slotCount && ! grabbable; ++i)
+        grabbable = slots[(size_t) i].filled
+                    && getSlotRect(i).contains(position);
+    setMouseCursor(grabbable ? juce::MouseCursor::DraggingHandCursor
+                             : juce::MouseCursor::NormalCursor);
+}
+
+void SeqStripComponent::mouseMove(const juce::MouseEvent& e)
+{
+    updateCursor(e.getPosition());
+}
+
+void SeqStripComponent::mouseExit(const juce::MouseEvent&)
+{
+    setMouseCursor(juce::MouseCursor::NormalCursor);
 }
 
 void SeqStripComponent::mouseDown(const juce::MouseEvent& e)
 {
     if (! e.mods.isLeftButtonDown())
         return;
+
+    pressedSlot = -1;
+    reordering = false;
+    dragTargetIndex = -1;
+    dragStarted = false;
+
     if (getDragHandleArea().contains(e.getPosition()))
     {
         dragArmed = true;
-        dragStarted = false;
         return;
     }
+
+    // Pressing a filled slot arms a reorder; removal is deferred to
+    // mouse-up so grabbing a slot never deletes its chord.
     for (int i = 0; i < slotCount; ++i)
-        if (slots[(size_t) i].filled && getSlotRect(i).contains(e.getPosition()))
+        if (slots[(size_t) i].filled
+            && getSlotRect(i).contains(e.getPosition()))
         {
-            if (onSlotClicked) onSlotClicked(i);
+            pressedSlot = i;
+            dragTargetIndex = i;
+            dragMouseX = e.x;
+            grabOffsetX = e.x - getSlotRect(i).getX();
             return;
         }
 }
@@ -836,15 +951,47 @@ void SeqStripComponent::mouseDrag(const juce::MouseEvent& e)
 {
     if (dragArmed && ! dragStarted && e.getDistanceFromDragStart() > 8)
     {
+        // DRAG MIDI handle: external drag of the whole progression.
         dragStarted = true;
         if (onDragRequested) onDragRequested();
+        return;
+    }
+
+    if (pressedSlot >= 0
+        && (reordering || e.getDistanceFromDragStart() > 8))
+    {
+        reordering = true;
+        dragMouseX = e.x;
+        dragTargetIndex = targetIndexForX(e.x);
+        repaint();
     }
 }
 
-void SeqStripComponent::mouseUp(const juce::MouseEvent&)
+void SeqStripComponent::mouseUp(const juce::MouseEvent& e)
 {
+    if (reordering && pressedSlot >= 0)
+    {
+        // Drop inside the strip commits the reorder; dropping
+        // outside cancels it (and never removes the slot).
+        if (getSlotsArea().contains(e.getPosition())
+            && dragTargetIndex >= 0 && dragTargetIndex != pressedSlot
+            && slots[(size_t) pressedSlot].filled && onSlotMoved)
+            onSlotMoved(pressedSlot, dragTargetIndex);
+    }
+    else if (pressedSlot >= 0
+             && getSlotRect(pressedSlot).contains(e.getPosition())
+             && onSlotClicked)
+    {
+        // Plain click on a filled slot: remove it, as before.
+        onSlotClicked(pressedSlot);
+    }
+
+    pressedSlot = -1;
+    reordering = false;
+    dragTargetIndex = -1;
     dragArmed = false;
     dragStarted = false;
+    repaint();
 }
 
 //==============================================================================
@@ -1128,6 +1275,11 @@ ChordPadVSTAudioProcessorEditor::ChordPadVSTAudioProcessorEditor(
         audioProcessor.removeSeqSlot(index);
         refreshSeqStrip();
     };
+    seqStrip.onSlotMoved = [this] (int fromIndex, int toIndex)
+    {
+        audioProcessor.moveSeqSlot(fromIndex, toIndex);
+        refreshSeqStrip();
+    };
     seqStrip.onDragRequested = [this] { startSeqDrag(); };
     addChildComponent(seqStrip);
     seqStrip.toBack(); // caption/PLAY/count/CLEAR sit on top of it
@@ -1192,6 +1344,18 @@ ChordPadVSTAudioProcessorEditor::ChordPadVSTAudioProcessorEditor(
         refreshKnobs();
     };
     addAndMakeVisible(arpGateKnob);
+
+    // Velocity knob: 1-127 (default 110) for everything PAD MAN
+    // plays or writes — pads, arp, SEQ preview, on-screen keyboard,
+    // drag-exported MIDI. THRU notes keep their own velocity.
+    velKnob.setCaption("VEL");
+    velKnob.onValueChanged = [this] (double norm)
+    {
+        audioProcessor.setVelocity(
+            (int) std::lround(1.0 + norm * 126.0));
+        refreshKnobs();
+    };
+    addAndMakeVisible(velKnob);
 
     setupSegmented(arpOctaveButtons[0], "OCT 1", 1003);
     setupSegmented(arpOctaveButtons[1], "OCT 2", 1003);
@@ -1308,6 +1472,10 @@ void ChordPadVSTAudioProcessorEditor::refreshKnobs()
     const int gate = audioProcessor.getArpGatePercent();
     arpGateKnob.setNormalized((gate - 5) / 95.0);
     arpGateKnob.setValueText(juce::String(gate) + "%");
+
+    const int velocity = audioProcessor.getVelocity();
+    velKnob.setNormalized((velocity - 1) / 126.0);
+    velKnob.setValueText(juce::String(velocity));
 }
 
 void ChordPadVSTAudioProcessorEditor::setSeqMode(bool shouldBeOn)
@@ -1327,9 +1495,9 @@ void ChordPadVSTAudioProcessorEditor::setSeqMode(bool shouldBeOn)
         juce::String::fromUTF8(
             shouldBeOn
                 ? "SEQ: press pads to fill slots  \xc2\xb7  "
+                  "Drag slot: reorder  \xc2\xb7  "
                   "Click slot: remove  \xc2\xb7  PLAY: preview  \xc2\xb7  "
-                  "Drag MIDI: paste progression  \xc2\xb7  "
-                  "Right-click pad: edit"
+                  "Drag MIDI: paste progression"
                 : "Click: play  \xc2\xb7  Right-click: edit  \xc2\xb7  "
                   "Drag pad: paste chord / arp MIDI  \xc2\xb7  "
                   "Knobs: drag / wheel (Shift = fine)  \xc2\xb7  "
@@ -1373,6 +1541,7 @@ void ChordPadVSTAudioProcessorEditor::startSeqDrag()
     arp.stepBeats = audioProcessor.getArpStepBeats();
     arp.gateFraction = audioProcessor.getArpGateFraction();
     arp.octaves = audioProcessor.getArpOctaves();
+    arp.velocity = audioProcessor.getVelocity();
     arp.seed = (std::uint32_t) juce::Time::currentTimeMillis();
 
     const auto bytes = chordpad::buildProgressionMidiBytes(
@@ -1424,12 +1593,14 @@ void ChordPadVSTAudioProcessorEditor::startPadDrag(int index)
         arp.stepBeats = audioProcessor.getArpStepBeats();
         arp.gateFraction = audioProcessor.getArpGateFraction();
         arp.octaves = audioProcessor.getArpOctaves();
+        arp.velocity = audioProcessor.getVelocity();
         arp.seed = (std::uint32_t) juce::Time::currentTimeMillis();
         bytes = chordpad::buildArpeggioMidiBytes(notes, lengthTicks, arp);
     }
     else
     {
-        bytes = chordpad::buildMidiFileBytes(notes, lengthTicks, 100);
+        bytes = chordpad::buildMidiFileBytes(notes, lengthTicks,
+                                             audioProcessor.getVelocity());
     }
 
     // Unique temp file: PADMAN_Am9_….mid / PADMAN_Am9_arp_….mid
@@ -1557,21 +1728,22 @@ void ChordPadVSTAudioProcessorEditor::resized()
         auto place = [&x] (juce::Component& c, int w)
         {
             c.setBounds(x, 138, w, 32);
-            x += w + 8;
+            x += w + 7;
         };
-        place(rootlessToggle, 86);
+        place(rootlessToggle, 76);
         place(bassToggle, 62);
         place(thruToggle, 68);
         place(editButton, 48);
-        place(seqToggle, 60);
-        x += 8; // section gap
+        place(seqToggle, 54);
+        x += 7; // section gap
         place(arpToggle, 59);
-        place(arpPatternBox, 89);
-        place(arpRateKnob, 60);
+        place(arpPatternBox, 82);
+        place(arpRateKnob, 52);
         place(arpFreeToggle, 60);
-        place(arpGateKnob, 60);
-        place(arpOctaveButtons[0], 54);
-        place(arpOctaveButtons[1], 54);
+        place(arpGateKnob, 52);
+        place(velKnob, 52);
+        place(arpOctaveButtons[0], 46);
+        place(arpOctaveButtons[1], 46);
     }
 
     // SEQ strip (only while SEQ is on; everything below shifts down
